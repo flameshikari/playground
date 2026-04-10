@@ -1,0 +1,78 @@
+/* @media all and ( min-width: 640px ) {
+	span { font-size: 18pt; }
+	a { font-size: 14pt; }
+}
+
+@media all and ( min-width: 1280px ) {
+	span { font-size: 22pt; }
+	a { font-size: 18pt; }
+} */
+
+@font-face {
+	font-family: 'bernadette';
+	src: url('./font.woff');
+}
+
+* {
+	font-family: 'bernadette';
+	color: #d8d8d8;
+	outline: none;
+	text-decoration: none;
+	font-size: 40px;
+	user-select: none;
+	word-break: break-all;
+	-moz-user-select: none;
+	-webkit-user-select: none;
+	-ms-user-select: none;
+	-webkit-user-drag: none;
+	-webkit-touch-callout: none;
+}
+
+body {
+	cursor: default;
+	background: #010101;
+	margin: 5px;
+} 
+
+
+a {
+	color: #777;
+}
+
+.value {
+	color: white;
+}
+
+a:hover {
+	opacity: 0.75;
+	cursor: pointer;
+}
+
+.container {
+	position: absolute;
+	text-align: center;
+	top: 50%;
+	left: 50%;
+	-moz-transform: translateX(-50%) translateY(-50%);
+	-webkit-transform: translateX(-50%) translateY(-50%);
+	transform: translateX(-50%) translateY(-50%);
+}
+
+img {
+	width: 20ch;
+}
+
+@media (prefers-color-scheme: light) {
+	* {
+		color: #000;
+	}
+	body {
+		background: #fff;
+	}
+	a {
+		color: #777;
+	}
+	.value {
+		color: black;
+	}
+}
