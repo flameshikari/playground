@@ -1,0 +1,128 @@
+diff --git a/keyboards/keychron/common/wireless/lkbt51.c b/keyboards/keychron/common/wireless/lkbt51.c
+index cb17f7b..0df8a95 100644
+--- a/keyboards/keychron/common/wireless/lkbt51.c
++++ b/keyboards/keychron/common/wireless/lkbt51.c
+@@ -328,23 +328,15 @@ void lkbt51_send_cmd(uint8_t* payload, uint8_t len, bool ack_enable, bool retry)
+ #endif
+ }
+ 
+-void lkbt51_read(uint8_t* payload, uint8_t len) {
+-    uint8_t i;
+-    uint8_t pkt[PACKET_MAX_LEN] = {0};
+-    memset(pkt, 0, PACKET_MAX_LEN);
+-
+-    i        = 0;
+-    pkt[i++] = 0x84;
+-    pkt[i++] = 0x7f;
+-    pkt[i++] = 0x00;
+-    pkt[i++] = 0x80;
+-
+-    i += len;
++// The SPI read clocks out a four-byte command before receiving the module data.
++enum { LKBT51_READ_PREFIX = 4, LKBT51_READ_CAPACITY = LKBT51_READ_PREFIX + PACKET_MAX_LEN };
+ 
++static void lkbt51_read(uint8_t buf[LKBT51_READ_CAPACITY], uint8_t len) {
+ #if HAL_USE_SPI
++    static const uint8_t command[LKBT51_READ_CAPACITY] = {0x84, 0x7f, 0x00, 0x80};
+     spiStart(&WT_DRIVER, &spicfg);
+     spiSelect(&WT_DRIVER);
+-    spiExchange(&WT_DRIVER, i, pkt, payload);
++    spiExchange(&WT_DRIVER, LKBT51_READ_PREFIX + len, command, buf);
+     spiUnselect(&WT_DRIVER);
+     spiStop(&WT_DRIVER);
+ #endif
+@@ -847,9 +839,11 @@ static void lkbt51_event_handler(uint8_t evt_type, uint8_t* data, uint8_t len, u
+ 
+     switch (evt_type) {
+         case LKBT51_EVT_ACK:
++            if (len < 3) return;
+             ack_handler(data, len);
+             break;
+         case LKBT51_EVT_RESET:
++            if (len < 1) return;
+             kc_printf("LKBT51_EVT_RESET\n");
+             event.evt_type      = EVT_RESET;
+             event.params.reason = data[0];
+@@ -861,11 +855,13 @@ static void lkbt51_event_handler(uint8_t evt_type, uint8_t* data, uint8_t len, u
+             kc_printf("LKBT51_EVT_HOST_TYPE\n");
+             break;
+         case LKBT51_EVT_HID_EVENT:
++            if (len < 1) return;
+             kc_printf("LKBT51_EVT_HID_EVENT\n");
+             event.evt_type   = EVT_HID_INDICATOR;
+             event.params.led = data[0];
+             break;
+         case LKBT51_EVT_QUERY_RSP:
++            if (len < 3) return;
+             kc_printf("LKBT51_EVT_QUERY_RSP\n\r");
+             query_rsp_handler(data, len);
+             break;
+@@ -892,18 +888,13 @@ static void lkbt51_event_handler(uint8_t evt_type, uint8_t* data, uint8_t len, u
+ }
+ 
+ void lkbt51_task(void) {
+-#define VALID_DATA_START_INDEX 4
+-#define BUFFER_SIZE 64
+-
+-    static bool    wait_for_new_pkt = true;
+-    static uint8_t len              = 0xff;
+-    static uint8_t sn               = 0;
+-
+     if (gpio_read_pin(WIRELESS_TO_MCU_INT_PIN) == 0) {
+-        uint8_t buf[BUFFER_SIZE] = {0};
+-        lkbt51_read(buf, expect_len);
+-
+-        uint8_t* pbuf = buf + VALID_DATA_START_INDEX;
++        uint8_t buf[LKBT51_READ_CAPACITY] = {0};
++        const uint8_t len = expect_len;
++        if (len < 9 || len > PACKET_MAX_LEN) return;
++        lkbt51_read(buf, len);
++        const uint8_t end = LKBT51_READ_PREFIX + len;
++        uint8_t* pbuf = buf + LKBT51_READ_PREFIX;
+ 
+         if (pbuf[0] == 0xAA && pbuf[1] == 0x54 && pbuf[4] == (uint8_t)(~0x54) && pbuf[5] == (uint8_t)(~0xAA)) {
+             uint16_t protol_ver = pbuf[3] << 8 | pbuf[2];
+@@ -985,32 +976,18 @@ void lkbt51_task(void) {
+             }
+         }
+ 
+-        pbuf = buf;
+-        if (wait_for_new_pkt) {
+-            for (uint8_t i = 10; i < BUFFER_SIZE - 5; i++) {
+-                if (buf[i] == 0xAA && buf[i + 1] == 0x57     // Packet Head
+-                    && (~buf[i + 2] & 0xFF) == buf[i + 3]) { // Check wheather len is valid
+-                    len              = buf[i + 2];
+-                    sn               = buf[i + 4];
+-                    pbuf             = &buf[i + 5];
+-                    wait_for_new_pkt = false;
+-                }
+-            }
+-        }
+-
+-        if (!wait_for_new_pkt && BUFFER_SIZE - 5 >= len) {
+-            wait_for_new_pkt = true;
+-
++        // Locate a complete event within this transfer. Payload bytes can also
++        // contain the sync pattern, so stop scanning once the frame is accepted.
++        for (uint8_t i = 10; i + 5 <= end; ++i) {
++            if (buf[i] != 0xAA || buf[i + 1] != 0x57 || (buf[i + 2] ^ buf[i + 3]) != 0xFF) continue;
++            uint8_t size = buf[i + 2];
++            if (size < 3 || size > end - i - 5) continue;
++            uint8_t *frame = buf + i + 5;
+             uint16_t checksum = 0;
+-            for (int i = 0; i < len - 2; i++) {
+-                checksum += pbuf[i];
+-            }
+-
+-            if ((checksum & 0xff) == pbuf[len - 2] && ((checksum >> 8) & 0xff) == pbuf[len - 1]) {
+-                lkbt51_event_handler(pbuf[0], pbuf + 1, len - 3, sn);
+-            } else {
+-                // TODO: Error handle
+-            }
++            for (uint8_t n = 0; n < size - 2; ++n) checksum += frame[n];
++            if (checksum != (uint16_t)(frame[size - 2] | frame[size - 1] << 8)) continue;
++            lkbt51_event_handler(frame[0], frame + 1, size - 3, buf[i + 4]);
++            break;
+         }
+     }
+     // Check if we need to reset the module

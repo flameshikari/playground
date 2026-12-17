@@ -1,6 +1,5 @@
 services:
   htmlol:
-    image: flameshikari/htmlol
     container_name: htmlol
     restart: unless-stopped
     build: .

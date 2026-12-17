@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LSPosed</string>
+
+    <string name="no_root">Root access is required.</string>
+</resources>

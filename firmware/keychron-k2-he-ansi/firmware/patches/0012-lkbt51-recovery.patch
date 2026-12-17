@@ -1,0 +1,216 @@
+diff --git a/drivers/led/snled27351-spi.c b/drivers/led/snled27351-spi.c
+index 8e0189a..6bb80d6 100644
+--- a/drivers/led/snled27351-spi.c
++++ b/drivers/led/snled27351-spi.c
+@@ -227,6 +227,11 @@ void snled27351_update_led_control_registers(uint8_t index) {
+ }
+ 
+ void snled27351_flush(void) {
++#if defined(LK_WIRELESS_ENABLE) && defined(MCU_TO_WIRELESS_INT_PIN)
++    // The wake pulse holds the radio chip select low on the shared SPI bus.
++    // Leave dirty buffers intact for the next flush.
++    if (!gpio_read_pin(MCU_TO_WIRELESS_INT_PIN)) return;
++#endif
+     for (uint8_t i = 0; i < SNLED27351_DRIVER_COUNT; i++) {
+         snled27351_update_pwm_buffers(i);
+     }
+diff --git a/keyboards/keychron/common/wireless/lkbt51.c b/keyboards/keychron/common/wireless/lkbt51.c
+index af394b2..a90309f 100644
+--- a/keyboards/keychron/common/wireless/lkbt51.c
++++ b/keyboards/keychron/common/wireless/lkbt51.c
+@@ -21,6 +21,7 @@
+ #include "battery.h"
+ #include "raw_hid.h"
+ #include "report_buffer.h"
++#include "transport.h"
+ #include "factory_test.h"
+ 
+ extern void factory_test_send(bool usb, uint8_t* payload, uint8_t length);
+@@ -164,6 +165,64 @@ static uint32_t factory_reset_timer = 0;
+ 
+ #ifdef LKBT51_RESET_PIN
+ static volatile uint32_t lkbt51_last_comm_time = 0;
++static enum { RADIO_READY, RESET_LOW, RESET_BOOT, WAKE_LOW, WAKE_SETTLE } recovery_phase;
++static uint32_t phase_started;
++static bool recovering_reset;
++
++static void cancel_recovery(void) {
++    if (recovery_phase == RESET_LOW) gpio_write_pin_high(LKBT51_RESET_PIN);
++    if (recovery_phase == WAKE_LOW) gpio_write_pin_high(MCU_TO_WIRELESS_INT_PIN);
++    recovery_phase = RADIO_READY;
++    recovering_reset = false;
++    lkbt51_last_comm_time = 0;
++}
++
++static void begin_wake(void) {
++    gpio_write_pin_low(MCU_TO_WIRELESS_INT_PIN);
++    recovery_phase = WAKE_LOW;
++    phase_started = timer_read32();
++}
++
++// Keep scanning while the module reboots. Only one GPIO transition per
++// phase, even when a scan takes longer than the requested pulse.
++static void recovery_task(void) {
++    if (!(get_transport() & TRANSPORT_WIRELESS)) {
++        cancel_recovery();
++        return;
++    }
++    switch (recovery_phase) {
++        case RESET_LOW:
++            if (timer_elapsed32(phase_started) < 10) return;
++            gpio_write_pin_high(LKBT51_RESET_PIN);
++            phase_started = timer_read32();
++            recovery_phase = RESET_BOOT;
++            return;
++        case RESET_BOOT:
++            if (timer_elapsed32(phase_started) < 200) return;
++            if (timer_elapsed32(wake_time) > 3000) {
++                begin_wake();
++                return;
++            }
++            break;
++        case WAKE_LOW:
++            if (timer_elapsed32(phase_started) < 10) return;
++            gpio_write_pin_high(MCU_TO_WIRELESS_INT_PIN);
++            phase_started = timer_read32();
++            recovery_phase = WAKE_SETTLE;
++            return;
++        case WAKE_SETTLE:
++            if (timer_elapsed32(phase_started) < 300) return;
++            break;
++        default:
++            return;
++    }
++    recovery_phase = RADIO_READY;
++    wake_time = timer_read32();
++    wireless_connect_ex(get_transport() == TRANSPORT_P2P4 ? P24G_INDEX : 0, 0);
++    // As in the original watchdog, don't reset forever on a silent module.
++    if (recovering_reset) lkbt51_last_comm_time = 0;
++    recovering_reset = false;
++}
+ #endif
+ 
+ // clang-format off
+@@ -218,6 +277,7 @@ const SPIConfig spicfg = {
+ 
+ void lkbt51_init(bool wakeup_from_low_power_mode) {
+ #ifdef LKBT51_RESET_PIN
++    cancel_recovery();
+     if (!wakeup_from_low_power_mode) {
+         gpio_set_pin_output_push_pull(LKBT51_RESET_PIN);
+         gpio_write_pin_low(LKBT51_RESET_PIN);
+@@ -248,6 +308,10 @@ void lkbt51_init(bool wakeup_from_low_power_mode) {
+ }
+ 
+ static inline void lkbt51_wake(void) {
++#ifdef LKBT51_RESET_PIN
++    // Explicit pairing, factory reset and DFU take priority.
++    if (recovery_phase != RADIO_READY) cancel_recovery();
++#endif
+     if (timer_elapsed32(wake_time) > 3000) {
+         wake_time = timer_read32();
+ 
+@@ -286,6 +350,9 @@ void lkbt51_send_protocol_ver(uint16_t ver) {
+ }
+ 
+ void lkbt51_send_cmd(uint8_t* payload, uint8_t len, bool ack_enable, bool retry) {
++#ifdef LKBT51_RESET_PIN
++    if (recovery_phase != RADIO_READY) return;
++#endif
+     static uint8_t sn = 0;
+     uint8_t        i;
+     uint8_t        pkt[PACKET_MAX_LEN] = {0};
+@@ -503,6 +570,16 @@ void lkbt51_become_discoverable(uint8_t host_idx, void* param) {
+ 
+ /* Timeout : 2 ~ 255 seconds */
+ void lkbt51_connect(uint8_t hostIndex, uint16_t timeout) {
++#ifdef LKBT51_RESET_PIN
++    // A key after a disconnect can request the default host on each scan.
++    if (!hostIndex && !timeout && get_transport() == TRANSPORT_P2P4) {
++        if (recovery_phase != RADIO_READY) return;
++        if (timer_elapsed32(wake_time) > 3000) {
++            begin_wake();
++            return;
++        }
++    }
++#endif
+     uint8_t i = 0;
+     memset(payload, 0, PACKET_MAX_LEN);
+ 
+@@ -521,6 +598,9 @@ void lkbt51_connect(uint8_t hostIndex, uint16_t timeout) {
+ }
+ 
+ void lkbt51_disconnect(void) {
++#ifdef LKBT51_RESET_PIN
++    cancel_recovery();
++#endif
+     uint8_t i = 0;
+     memset(payload, 0, PACKET_MAX_LEN);
+ 
+@@ -888,6 +968,12 @@ static void lkbt51_event_handler(uint8_t evt_type, uint8_t* data, uint8_t len, u
+ }
+ 
+ void lkbt51_task(void) {
++#ifdef LKBT51_RESET_PIN
++    if (recovery_phase != RADIO_READY) {
++        recovery_task();
++        return;
++    }
++#endif
+     if (gpio_read_pin(WIRELESS_TO_MCU_INT_PIN) == 0) {
+         uint8_t buf[LKBT51_READ_CAPACITY] = {0};
+         const uint8_t len = expect_len;
+@@ -993,14 +1079,14 @@ void lkbt51_task(void) {
+     // Check if we need to reset the module
+ #ifdef LKBT51_RESET_PIN
+     if (lkbt51_last_comm_time && timer_elapsed32(lkbt51_last_comm_time) > LKBT51_COMM_TIMEOUT_MS) {
+-        gpio_write_pin_low(LKBT51_RESET_PIN);
+-        wait_ms(10);
+-        gpio_write_pin_high(LKBT51_RESET_PIN);
+-        // rgb_matrix_set_color_all(255, 0, 0);
+-        // rgb_matrix_driver.flush();
+-        wait_ms(200);
+-        lkbt51_connect(0, 0);
+         lkbt51_last_comm_time = 0;
++        if (!(get_transport() & TRANSPORT_WIRELESS)) return;
++        link_count(&link_stats.resets);
++        wireless_begin_recovery();
++        recovering_reset = true;
++        gpio_write_pin_low(LKBT51_RESET_PIN);
++        recovery_phase = RESET_LOW;
++        phase_started = timer_read32();
+     }
+ #endif
+ }
+diff --git a/keyboards/keychron/common/wireless/wireless.c b/keyboards/keychron/common/wireless/wireless.c
+index 245f10a..a161b73 100644
+--- a/keyboards/keychron/common/wireless/wireless.c
++++ b/keyboards/keychron/common/wireless/wireless.c
+@@ -236,6 +236,15 @@ void wireless_disconnect(void) {
+     if (wireless_transport.disconnect) wireless_transport.disconnect();
+ }
+ 
++void wireless_begin_recovery(void) {
++    // Drop the interrupted session, including any queued connection events.
++    // Wait for the actual module reset event before configuring it again.
++    wireless_state = WT_RESET;
++    wireless_event_queue_init();
++    report_buffer_init();
++    lpm_timer_reset();
++}
++
+ /* Called when the BT device is reset. */
+ static void wireless_enter_reset(uint8_t reason) {
+     kc_printf("wireless_enter_reset\n\r");
+diff --git a/keyboards/keychron/common/wireless/wireless.h b/keyboards/keychron/common/wireless/wireless.h
+index 0207678..50a7dd2 100644
+--- a/keyboards/keychron/common/wireless/wireless.h
++++ b/keyboards/keychron/common/wireless/wireless.h
+@@ -90,6 +90,7 @@ void wireless(void);
+ bool wireless_event_enqueue(wireless_event_t event);
+ 
+ void wireless_connect(void);
++void wireless_begin_recovery(void);
+ void wireless_connect_ex(uint8_t host_idx, uint16_t timeout);
+ void wireless_disconnect(void);
+ 

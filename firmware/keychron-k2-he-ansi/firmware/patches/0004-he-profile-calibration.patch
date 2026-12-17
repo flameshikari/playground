@@ -1,0 +1,114 @@
+diff --git a/keyboards/keychron/common/analog_matrix/analog_matrix.c b/keyboards/keychron/common/analog_matrix/analog_matrix.c
+index 9b24c4c..1cab120 100644
+--- a/keyboards/keychron/common/analog_matrix/analog_matrix.c
++++ b/keyboards/keychron/common/analog_matrix/analog_matrix.c
+@@ -582,11 +582,44 @@ void auto_caliration_check(uint8_t row, uint8_t col, uint16_t value) {
+     }
+ }
+ 
++/* Data written by firmware with EECONFIG_KB_DATA_VERSION_V4 kept the current profile index in byte
++ * OFFSET_CALIBRATION + 1, which is also the first byte of the calibration table (low byte of key [0][0]'s zero
++ * travel). Whichever was written last won. The external EEPROM only ever gets the calibration, so it still has the
++ * right byte: if the two copies differ, the emulated byte is the profile index (the last write was a profile
++ * switch) and the calibration byte is put back from the external EEPROM. */
++static void analog_matrix_eeconfig_migrate(void) {
++    if (eeprom_read_dword(EECONFIG_KEYBOARD) != EECONFIG_KB_DATA_VERSION_V4) return;
++
++    uint8_t *shared  = (uint8_t *)(EECONFIG_BASE_ANALOG_MATRIX + OFFSET_CALIBRATION + 1);
++    uint8_t  emu     = eeprom_read_byte(shared);
++    uint8_t  profile = 0;
++    uint32_t magic   = 0;
++    uint8_t  ext_calibrated = 0, ext = emu;
++
++    he_eeprom_read_block(&magic, 0, 4);
++    if (magic == VENDOR_ID) he_eeprom_read_block(&ext_calibrated, (void *)(EXTERNAL_EEPROM_OFFSET + OFFSET_CALIBRATION), 1);
++    if (ext_calibrated) {
++        he_eeprom_read_block(&ext, (void *)(EXTERNAL_EEPROM_OFFSET + OFFSET_CALIBRATION + 1), 1);
++        if (ext != emu) {
++            if (emu < PROFILE_COUNT) profile = emu;
++        }
++    } else if (emu < PROFILE_COUNT && !eeprom_read_byte((uint8_t *)(EECONFIG_BASE_ANALOG_MATRIX + OFFSET_CALIBRATION))) {
++        profile = emu; // no calibration anywhere: the byte can only have been the profile index
++    }
++    // Finish an interrupted migration using the already recovered profile.
++    if ((eeprom_read_byte(EECONFIG_BASE_HE_CURRENT_PROFILE) ^ HE_PROFILE_TAG) >= PROFILE_COUNT)
++        eeprom_update_byte(EECONFIG_BASE_HE_CURRENT_PROFILE, HE_PROFILE_TAG | profile);
++    if (ext_calibrated && ext != emu) eeprom_update_byte(shared, ext);
++    eeprom_update_dword(EECONFIG_KEYBOARD, EECONFIG_KB_DATA_VERSION);
++}
++
+ void analog_matrix_eeconfig_init(void) {
+     bool reset_profiles = false;
+     if (!eeconfig_is_enabled()) {
+         eeconfig_init();
+         reset_profiles = true;
++    } else {
++        analog_matrix_eeconfig_migrate();
+     }
+ 
+     profile_init(reset_profiles);
+diff --git a/keyboards/keychron/common/analog_matrix/analog_matrix_eeconfig.h b/keyboards/keychron/common/analog_matrix/analog_matrix_eeconfig.h
+index bf14e44..88fea23 100644
+--- a/keyboards/keychron/common/analog_matrix/analog_matrix_eeconfig.h
++++ b/keyboards/keychron/common/analog_matrix/analog_matrix_eeconfig.h
+@@ -49,9 +49,9 @@
+ 
+ // clang-format on
+ #define OFFSET_CALIBRATION 0
+-#define OFFSET_CURRENT_PROFILE (OFFSET_CALIBRATION + 1)
+-
+-#define OFFSET_CALIBRATED_DATA_START (OFFSET_CURRENT_PROFILE)
++/* The current profile index used to be stored at OFFSET_CALIBRATION + 1, which is also the first byte of the
++ * calibration table. It now has its own byte, EECONFIG_BASE_HE_CURRENT_PROFILE (eeconfig_kb.h). */
++#define OFFSET_CALIBRATED_DATA_START (OFFSET_CALIBRATION + 1)
+ #define OFFSET_CALIBRATED_DATA_END (OFFSET_CALIBRATED_DATA_START + MATRIX_ROWS * MATRIX_COLS * SIZE_OF_CALIB_VALUE_T)
+ 
+ #define OFFSET_PROFILES_START (OFFSET_CALIBRATED_DATA_END)
+@@ -65,7 +65,9 @@
+ 
+ /* Size of analog matrix eeconfig */
+ #define EECONFIG_SIZE_ANALOG_MATRIX OFFSET_GAME_CONTROLLER_MODE_END
+-/* EE config data version */
+-#define EECONFIG_KB_DATA_VERSION KC_ANALOG_MATRIX_VERSION
++/* EE config data version. 0x34340104: current profile index moved out of the calibration table
++ * (see analog_matrix_eeconfig_migrate) */
++#define EECONFIG_KB_DATA_VERSION_V4 KC_ANALOG_MATRIX_VERSION
++#define EECONFIG_KB_DATA_VERSION 0x34340104
+ 
+ #define EXTERNAL_EEPROM_OFFSET 4
+diff --git a/keyboards/keychron/common/analog_matrix/profile.c b/keyboards/keychron/common/analog_matrix/profile.c
+index 1feff29..9a04a99 100644
+--- a/keyboards/keychron/common/analog_matrix/profile.c
++++ b/keyboards/keychron/common/analog_matrix/profile.c
+@@ -117,7 +117,7 @@ void profile_init(bool reset) {
+ 
+         eeprom_read_block(buf, (void *)EECONFIG_BASE_ANALOG_MATRIX, EECONFIG_SIZE_ANALOG_MATRIX);
+ 
+-        current_profile_index = buf[OFFSET_CURRENT_PROFILE];
++        current_profile_index = eeprom_read_byte(EECONFIG_BASE_HE_CURRENT_PROFILE) ^ HE_PROFILE_TAG;
+         if (current_profile_index >= PROFILE_COUNT) current_profile_index = 0;
+ 
+         cur_prof = &profile[current_profile_index];
+@@ -161,7 +161,7 @@ bool profile_select(uint8_t prof_idx, bool indication) {
+         update_travel_configs();
+ 
+         eeprom_update_dword(EECONFIG_KEYBOARD, (EECONFIG_KB_DATA_VERSION));
+-        analog_matrix_eeprom_update(&prof_idx, (void *)OFFSET_CURRENT_PROFILE, 1);
++        eeprom_update_byte(EECONFIG_BASE_HE_CURRENT_PROFILE, HE_PROFILE_TAG | prof_idx);
+         analog_matrix_clear_advance_keys();
+     }
+     if (indication) {
+diff --git a/keyboards/keychron/common/eeconfig_kb.h b/keyboards/keychron/common/eeconfig_kb.h
+index e3c0ad7..d11fdd7 100644
+--- a/keyboards/keychron/common/eeconfig_kb.h
++++ b/keyboards/keychron/common/eeconfig_kb.h
+@@ -74,4 +74,9 @@
+ #define EECONFIG_BASE_WIRELESS_CONFIG EECONFIG_END_CUSTOM_RGB
+ #define EECONFIG_END_WIRELESS_CONFIG (EECONFIG_BASE_WIRELESS_CONFIG + __EECONFIG_SIZE_WIRELESS_CONFIG)
+ 
++// The K2 HE radio keymap reserves the high byte of its QMK user word for
++// the profile. Keep the keyboard block and every subsequent VIA offset stable.
++#define EECONFIG_BASE_HE_CURRENT_PROFILE ((uint8_t *)EECONFIG_USER + 3)
++#define HE_PROFILE_TAG 0xA0
++
+ #define EECONFIG_KB_DATA_SIZE (EECONFIG_END_WIRELESS_CONFIG - EECONFIG_BASE_LANGUAGE)

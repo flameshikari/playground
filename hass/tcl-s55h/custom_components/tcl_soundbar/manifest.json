@@ -1,0 +1,17 @@
+{
+  "domain": "tcl_soundbar",
+  "name": "TCL S55H",
+  "bluetooth": [
+    {"local_name": "tcl*[sS]55[hH]*", "connectable": true},
+    {"local_name": "TCL*[sS]55[hH]*", "connectable": true},
+    {"local_name": "S55[hH]*", "connectable": true},
+    {"local_name": "s55[hH]*", "connectable": true}
+  ],
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["bluetooth"],
+  "documentation": "https://github.com/5ham5h33r/tcl-soundbar-control/blob/main/docs/PROTOCOL.md",
+  "iot_class": "local_push",
+  "requirements": [],
+  "version": "0.2.0"
+}

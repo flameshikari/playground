@@ -1,0 +1,12 @@
+**
+!vendor/
+!vendor/qmk/
+!vendor/qmk/**
+**/.git
+**/.build
+!firmware/
+!firmware/keymap/
+!firmware/keymap/**
+!firmware/patches/
+!firmware/patches/*.patch
+!firmware/update.py

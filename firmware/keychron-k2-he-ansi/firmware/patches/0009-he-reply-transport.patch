@@ -1,0 +1,63 @@
+diff --git a/keyboards/keychron/common/analog_matrix/analog_matrix.c b/keyboards/keychron/common/analog_matrix/analog_matrix.c
+index 41295c3..fc318ed 100644
+--- a/keyboards/keychron/common/analog_matrix/analog_matrix.c
++++ b/keyboards/keychron/common/analog_matrix/analog_matrix.c
+@@ -18,6 +18,7 @@
+ #include "analog_matrix.h"
+ #include "keymap_introspection.h"
+ #include "raw_hid.h"
++#include "keychron_raw_hid.h"
+ #include "eeprom.h"
+ #include "eeprom_he.h"
+ #include "usb_main.h"
+@@ -901,7 +902,7 @@ static bool get_calibrated_value(uint8_t row, uint8_t col, uint8_t *data) {
+     return true;
+ }
+ 
+-void analog_matrix_rx(uint8_t *data, uint8_t length) {
++void analog_matrix_rx(uint8_t src, uint8_t *data, uint8_t length) {
+     if (data[0] != 0xA9) return;
+ 
+     uint8_t cmd     = data[1];
+@@ -911,7 +912,7 @@ void analog_matrix_rx(uint8_t *data, uint8_t length) {
+         case AMC_GET_VERSION:
+             data[2] = KC_ANALOG_MATRIX_VERSION & 0xFF;
+             // Extension flags; stock firmware echoes the request byte (0) here.
+-            data[3] = AMC_EXT_CONTINUOUS_RAPID_TRIGGER | (1u << 1); // USB bootloader jump
++            data[3] = AMC_EXT_CONTINUOUS_RAPID_TRIGGER | (src == RAW_HID_SRC_USB ? (1u << 1) : 0); // USB bootloader jump
+             break;
+ 
+         case AMC_GET_PROFILES_INFO:
+@@ -1017,7 +1018,7 @@ void analog_matrix_rx(uint8_t *data, uint8_t length) {
+             break;
+     }
+ 
+-    raw_hid_send(data, length);
++    kc_raw_hid_send(src, data, length);
+ }
+ 
+ void analog_matrix_indicator(void) {
+diff --git a/keyboards/keychron/common/analog_matrix/analog_matrix.h b/keyboards/keychron/common/analog_matrix/analog_matrix.h
+index 0528afc..455edae 100644
+--- a/keyboards/keychron/common/analog_matrix/analog_matrix.h
++++ b/keyboards/keychron/common/analog_matrix/analog_matrix.h
+@@ -122,7 +122,7 @@ uint8_t      analog_matrix_get_key_mode(uint8_t row, uint8_t col);
+ bool         analog_matrix_get_key_state(uint8_t row, uint8_t col);
+ bool         analog_matrix_calibrating(void);
+ matrix_row_t analog_matrix_get_row(uint8_t row);
+-void         analog_matrix_rx(uint8_t *data, uint8_t length);
++void         analog_matrix_rx(uint8_t src, uint8_t *data, uint8_t length);
+ void         analog_matrix_task(void);
+ void         analog_matrix_indicator(void);
+ void         analog_matrix_clear(void);
+--- a/keyboards/keychron/common/keychron_raw_hid.c
++++ b/keyboards/keychron/common/keychron_raw_hid.c
+@@ -250,7 +250,7 @@
+ 
+ #    ifdef ANANLOG_MATRIX
+         case 0xA9:
+-            analog_matrix_rx(data, length);
++            analog_matrix_rx(src, data, length);
+             return true;
+ #    endif
+         case 0xAA:

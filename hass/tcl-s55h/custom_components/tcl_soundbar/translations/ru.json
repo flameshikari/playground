@@ -1,0 +1,36 @@
+{
+  "title": "TCL S55H",
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Выберите саундбар",
+        "data": {"address": "Саундбар"}
+      },
+      "confirm": {
+        "title": "Добавить TCL S55H?",
+        "description": "Подключить саундбар с Bluetooth-адресом {address}?"
+      }
+    },
+    "abort": {
+      "already_configured": "Этот саундбар уже добавлен.",
+      "unsupported_device": "Устройство не распознано как TCL S55H.",
+      "no_devices_found": "Доступные TCL S55H не найдены. Включите саундбар, освободите соединение с TCL Home и проверьте, что адаптер или Bluetooth-прокси поддерживает активные подключения."
+    }
+  },
+  "entity": {
+    "button": {"pairing": {"name": "Сопряжение Bluetooth-аудио"}},
+    "number": {"bass": {"name": "Низкие частоты"}, "treble": {"name": "Высокие частоты"}},
+    "select": {
+      "source": {"name": "Источник"},
+      "eq": {"name": "Режим звука"},
+      "profile": {"name": "Профиль AI Sonic"}
+    },
+    "switch": {
+      "dts": {"name": "DTS Virtual:X"},
+      "night": {"name": "Ночной режим"},
+      "surround": {"name": "Объёмный звук"},
+      "dialogue": {"name": "Усиление диалогов"}
+    }
+  }
+}

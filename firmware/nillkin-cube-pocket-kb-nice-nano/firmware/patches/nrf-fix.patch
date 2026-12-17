@@ -1,0 +1,611 @@
+diff --git a/subsys/bluetooth/gatt_dm.c b/subsys/bluetooth/gatt_dm.c
+index 5d696ac2..80b988ff 100644
+--- a/subsys/bluetooth/gatt_dm.c
++++ b/subsys/bluetooth/gatt_dm.c
+@@ -409,7 +409,11 @@ static uint8_t discovery_process_attribute(struct bt_gatt_dm *dm,
+ 
+ 	if (bt_uuid_cmp(attr->uuid, BT_UUID_GATT_CHRC) == 0) {
+ 		cur_attr = attr_store(dm, attr, sizeof(struct bt_gatt_chrc));
+-		struct bt_gatt_chrc *cur_gatt_chrc = bt_gatt_dm_attr_chrc_val(cur_attr);
++		if (!cur_attr) {
++            discovery_complete_error(dm, -ENOMEM);
++            return BT_GATT_ITER_STOP;
++        }
++        struct bt_gatt_chrc *cur_gatt_chrc = bt_gatt_dm_attr_chrc_val(cur_attr);
+ 
+ 		cur_gatt_chrc->uuid = cur_attr->uuid;
+ 	} else {
+@@ -427,6 +431,22 @@ static uint8_t discovery_process_attribute(struct bt_gatt_dm *dm,
+ 	return BT_GATT_ITER_CONTINUE;
+ }
+ 
++/* Some peers omit declarations in Find Information. Use the handles
++ * returned by Read By Type and preserve the order used by binary search. */
++static struct bt_gatt_dm_attr *insert_missing(struct bt_gatt_dm *dm,
++        const struct bt_gatt_attr *attr, size_t extra)
++{
++    struct bt_gatt_dm_attr *pos = attr_store(dm, attr, extra);
++    if (!pos) return NULL;
++    struct bt_gatt_dm_attr item = *pos;
++    while (pos > dm->attrs && pos[-1].handle > item.handle) {
++        *pos = pos[-1];
++        pos--;
++    }
++    *pos = item;
++    return pos;
++}
++
+ static uint8_t discovery_process_characteristic(
+ 		struct bt_gatt_dm *dm,
+ 		const struct bt_gatt_attr *attr,
+@@ -443,15 +463,29 @@ static uint8_t discovery_process_characteristic(
+ 
+ 	__ASSERT_NO_MSG(bt_uuid_cmp(attr->uuid, BT_UUID_GATT_CHRC) == 0);
+ 
+-	cur_attr = attr_find_by_handle(dm, attr->handle);
+-	if (!cur_attr) {
+-		/* We should never be here is the server is working properly */
+-		discovery_complete_error(dm, -ESRCH);
+-		return BT_GATT_ITER_STOP;
+-	}
+-
+ 	gatt_chrc = attr->user_data;
+-	cur_gatt_chrc = bt_gatt_dm_attr_chrc_val(cur_attr);
++    if (attr->handle <= dm->attrs[0].handle || attr->handle > params->end_handle ||
++        gatt_chrc->value_handle <= attr->handle || gatt_chrc->value_handle > params->end_handle) {
++        discovery_complete_error(dm, -ERANGE);
++        return BT_GATT_ITER_STOP;
++    }
++    if (!attr_find_by_handle(dm, gatt_chrc->value_handle)) {
++        const struct bt_gatt_attr value = {
++            .handle = gatt_chrc->value_handle, .uuid = gatt_chrc->uuid,
++        };
++        if (!insert_missing(dm, &value, 0)) {
++            discovery_complete_error(dm, -ENOMEM);
++            return BT_GATT_ITER_STOP;
++        }
++    }
++    cur_attr = attr_find_by_handle(dm, attr->handle);
++    if (!cur_attr)
++        cur_attr = insert_missing(dm, attr, sizeof(struct bt_gatt_chrc));
++    if (!cur_attr || bt_uuid_cmp(cur_attr->uuid, BT_UUID_GATT_CHRC)) {
++        discovery_complete_error(dm, -EINVAL);
++        return BT_GATT_ITER_STOP;
++    }
++    cur_gatt_chrc = bt_gatt_dm_attr_chrc_val(cur_attr);
+ 
+ 	__ASSERT_NO_MSG(cur_gatt_chrc != NULL);
+ 
+diff --git a/subsys/bluetooth/services/hogp.c b/subsys/bluetooth/services/hogp.c
+index 96534878..64b4b37a 100644
+--- a/subsys/bluetooth/services/hogp.c
++++ b/subsys/bluetooth/services/hogp.c
+@@ -14,6 +14,8 @@
+ #include <zephyr/sys/byteorder.h>
+ 
+ LOG_MODULE_REGISTER(hogp, CONFIG_BT_HOGP_LOG_LEVEL);
++extern void record_hogp_error(int line);
++#define DIAG_ERR(...) do { record_hogp_error(__LINE__); LOG_ERR(__VA_ARGS__); } while (0)
+ 
+ /* Real report structure definition */
+ struct bt_hogp_rep_info {
+@@ -119,7 +121,7 @@ static int rep_new(struct bt_hogp *hogp,
+ 
+ 	rep = rep_alloc();
+ 	if (!rep) {
+-		LOG_ERR("No memory to create new report");
++		DIAG_ERR("No memory to create new report");
+ 		return -ENOMEM;
+ 	}
+ 	chrc_val = bt_gatt_dm_attr_chrc_val(rep_chrc);
+@@ -137,7 +139,7 @@ static int rep_new(struct bt_hogp *hogp,
+ 		gatt_desc = bt_gatt_dm_desc_by_uuid(dm, rep_chrc,
+ 						    BT_UUID_GATT_CCC);
+ 		if (!gatt_desc) {
+-			LOG_ERR("Missing Input Report CCC.");
++			DIAG_ERR("Missing Input Report CCC.");
+ 			rep_free(&rep);
+ 			return -EINVAL;
+ 		}
+@@ -152,7 +154,7 @@ static int rep_new(struct bt_hogp *hogp,
+ 	if (!gatt_desc) {
+ 		/* Not required for BOOT report */
+ 		if (!bt_uuid_cmp(chrc_val->uuid, BT_UUID_HIDS_REPORT)) {
+-			LOG_ERR("Missing Report Reference.");
++			DIAG_ERR("Missing Report Reference.");
+ 			rep_free(&rep);
+ 			return -EINVAL;
+ 		}
+@@ -161,7 +163,7 @@ static int rep_new(struct bt_hogp *hogp,
+ 	}
+ 	gatt_desc = bt_gatt_dm_desc_by_uuid(dm, rep_chrc, chrc_val->uuid);
+ 	if (!gatt_desc) {
+-		LOG_ERR("Missing Report Value.");
++		DIAG_ERR("Missing Report Value.");
+ 		rep_free(&rep);
+ 		return -EINVAL;
+ 	}
+@@ -231,7 +233,7 @@ static uint16_t chrc_value_handle_by_uuid(struct bt_gatt_dm *dm,
+ 	}
+ 	gatt_desc = bt_gatt_dm_desc_by_uuid(dm, gatt_chrc, uuid);
+ 	if (!gatt_desc) {
+-		LOG_ERR("No characteristic value found.");
++		DIAG_ERR("No characteristic value found.");
+ 		return 0;
+ 	}
+ 	return gatt_desc->handle;
+@@ -315,7 +317,7 @@ static int hid_sci_info_read_start(struct bt_hogp *hogp)
+ 	params->single.offset = 0;
+ 	err = bt_gatt_read(hogp->conn, params);
+ 	if (err) {
+-		LOG_ERR("HID SCI information read error (err: %d)", err);
++		DIAG_ERR("HID SCI information read error (err: %d)", err);
+ 	}
+ 	return err;
+ }
+@@ -341,7 +343,7 @@ static bool hid_sci_info_supported_intervals_present(const struct bt_hogp_sci_in
+ 
+ 	for (size_t i = 0; i < sci_info->num_groups; i++) {
+ 		if (sci_info->groups[i].stride_125us == 0) {
+-			LOG_ERR("SCI Information group %d has a stride of 0", i);
++			DIAG_ERR("SCI Information group %d has a stride of 0", i);
+ 			continue;
+ 		}
+ 
+@@ -360,15 +362,15 @@ static bool hid_sci_info_supported_intervals_present(const struct bt_hogp_sci_in
+ 	}
+ 
+ 	if (!interval_1_25ms_present) {
+-		LOG_ERR("HID SCI Device does not support mandatory 1.25ms connection interval");
++		DIAG_ERR("HID SCI Device does not support mandatory 1.25ms connection interval");
+ 	}
+ 
+ 	if (!interval_2_5ms_present) {
+-		LOG_ERR("HID SCI Device does not support mandatory 2.5ms connection interval");
++		DIAG_ERR("HID SCI Device does not support mandatory 2.5ms connection interval");
+ 	}
+ 
+ 	if (!interval_5ms_present) {
+-		LOG_ERR("HID SCI Device does not support mandatory 5ms connection interval");
++		DIAG_ERR("HID SCI Device does not support mandatory 5ms connection interval");
+ 	}
+ 
+ 	return interval_1_25ms_present && interval_2_5ms_present && interval_5ms_present;
+@@ -384,14 +386,14 @@ static uint8_t hid_sci_info_read_process(struct bt_conn *conn, uint8_t err,
+ 	hogp = CONTAINER_OF(params, struct bt_hogp, read_params);
+ 
+ 	if (err) {
+-		LOG_ERR("HID SCI information read error");
++		DIAG_ERR("HID SCI information read error");
+ 		hids_prep_error(hogp, err);
+ 		invalidate_sci_handles(hogp);
+ 		return BT_GATT_ITER_STOP;
+ 	}
+ 	if ((length < BT_HIDS_SCI_INFORMATION_MIN_LEN || length > BT_HIDS_SCI_INFORMATION_MAX_LEN)
+ 	    || !data) {
+-		LOG_ERR("Unexpected HID SCI information size: %u", length);
++		DIAG_ERR("Unexpected HID SCI information size: %u", length);
+ 		hids_prep_error(hogp, -ENOTSUP);
+ 		invalidate_sci_handles(hogp);
+ 		return BT_GATT_ITER_STOP;
+@@ -403,7 +405,7 @@ static uint8_t hid_sci_info_read_process(struct bt_conn *conn, uint8_t err,
+ 		hogp->sci_info.min_supported_conn_interval_125us, hogp->sci_info.num_groups);
+ 
+ 	if (hogp->sci_info.num_groups > BT_HIDS_SCI_INFORMATION_MAX_GROUPS) {
+-		LOG_ERR("Number of connection interval groups exceeds max allowed group count "
++		DIAG_ERR("Number of connection interval groups exceeds max allowed group count "
+ 			"in SCI Information: %u > %u",
+ 			hogp->sci_info.num_groups, BT_HIDS_SCI_INFORMATION_MAX_GROUPS);
+ 		hids_prep_error(hogp, -EMSGSIZE);
+@@ -418,7 +420,7 @@ static uint8_t hid_sci_info_read_process(struct bt_conn *conn, uint8_t err,
+ 	size_t expected_length = offset + hogp->sci_info.num_groups * group_size;
+ 
+ 	if (length < expected_length) {
+-		LOG_ERR("Data is too short to contain all the SCI information");
++		DIAG_ERR("Data is too short to contain all the SCI information");
+ 		hids_prep_error(hogp, -EMSGSIZE);
+ 		return BT_GATT_ITER_STOP;
+ 	}
+@@ -498,7 +500,7 @@ static int pm_read_start(struct bt_hogp *hogp)
+ 	hogp->read_params.single.offset = 0;
+ 	err = bt_gatt_read(hogp->conn, &(hogp->read_params));
+ 	if (err) {
+-		LOG_ERR("PM read error (err: %d)", err);
++		DIAG_ERR("PM read error (err: %d)", err);
+ 		return err;
+ 	}
+ 	return 0;
+@@ -513,12 +515,12 @@ static uint8_t pm_read_process(struct bt_conn *conn, uint8_t err,
+ 	hogp = CONTAINER_OF(params, struct bt_hogp, read_params);
+ 
+ 	if (err) {
+-		LOG_ERR("PM read error");
++		DIAG_ERR("PM read error");
+ 		hids_prep_error(hogp, err);
+ 		return BT_GATT_ITER_STOP;
+ 	}
+ 	if (length != 1 || !data) {
+-		LOG_ERR("Unexpected PM size");
++		DIAG_ERR("Unexpected PM size");
+ 		hids_prep_error(hogp, -ENOTSUP);
+ 		return BT_GATT_ITER_STOP;
+ 	}
+@@ -583,7 +585,7 @@ static int repref_read_start(struct bt_hogp *hogp, size_t rep_idx)
+ 	if (rep_idx >= hogp->rep_count) {
+ 		err = pm_read_start(hogp);
+ 		if (err) {
+-			LOG_ERR("Cannot start boot protocol read (err: %d)",
++			DIAG_ERR("Cannot start boot protocol read (err: %d)",
+ 				err);
+ 		}
+ 		return err;
+@@ -597,7 +599,7 @@ static int repref_read_start(struct bt_hogp *hogp, size_t rep_idx)
+ 	hogp->read_params.single.offset = 0;
+ 	err = bt_gatt_read(hogp->conn, &(hogp->read_params));
+ 	if (err) {
+-		LOG_ERR("Report reference read error (err: %d)", err);
++		DIAG_ERR("Report reference read error (err: %d)", err);
+ 		return err;
+ 	}
+ 	return 0;
+@@ -619,13 +621,13 @@ static uint8_t repref_read_process(struct bt_conn *conn, uint8_t err,
+ 	__ASSERT_NO_MSG(rep_idx < hogp->rep_count);
+ 
+ 	if (err) {
+-		LOG_ERR("Report (idx: %u) reference read error (err: %d)",
++		DIAG_ERR("Report (idx: %u) reference read error (err: %d)",
+ 			rep_idx, err);
+ 		hids_prep_error(hogp, err);
+ 		return BT_GATT_ITER_STOP;
+ 	}
+ 	if (length != 2 || !data) {
+-		LOG_ERR("Report (idx: %u) reference unexpected size (%u)",
++		DIAG_ERR("Report (idx: %u) reference unexpected size (%u)",
+ 			rep_idx, length);
+ 		hids_prep_error(hogp, -ENOTSUP);
+ 		return BT_GATT_ITER_STOP;
+@@ -633,7 +635,7 @@ static uint8_t repref_read_process(struct bt_conn *conn, uint8_t err,
+ 
+ 	rep = hogp->rep_info[rep_idx];
+ 	if ((uint8_t)rep->ref.type != bdata[1]) {
+-		LOG_ERR("Unexpected report type (%u while expecting %u)",
++		DIAG_ERR("Unexpected report type (%u while expecting %u)",
+ 			bdata[1], rep->ref.type);
+ 		hids_prep_error(hogp, -EINVAL);
+ 		return BT_GATT_ITER_STOP;
+@@ -678,7 +680,7 @@ static int hid_info_read_start(struct bt_hogp *hogp)
+ 
+ 	__ASSERT_NO_MSG(hogp);
+ 	if (hogp->handlers.info == 0) {
+-		LOG_ERR("Device ready without HID information characteristic");
++		DIAG_ERR("Device ready without HID information characteristic");
+ 		return -EINVAL;
+ 	}
+ 	LOG_DBG("HID information read start");
+@@ -688,7 +690,7 @@ static int hid_info_read_start(struct bt_hogp *hogp)
+ 	hogp->read_params.single.offset = 0;
+ 	err = bt_gatt_read(hogp->conn, &(hogp->read_params));
+ 	if (err) {
+-		LOG_ERR("HID information read error (err: %d)", err);
++		DIAG_ERR("HID information read error (err: %d)", err);
+ 		return err;
+ 	}
+ 	return 0;
+@@ -704,12 +706,12 @@ static uint8_t hid_info_read_process(struct bt_conn *conn, uint8_t err,
+ 	hogp = CONTAINER_OF(params, struct bt_hogp, read_params);
+ 
+ 	if (err) {
+-		LOG_ERR("HID information read error");
++		DIAG_ERR("HID information read error");
+ 		hids_prep_error(hogp, err);
+ 		return BT_GATT_ITER_STOP;
+ 	}
+ 	if (length != 4 || !data) {
+-		LOG_ERR("Unexpected HID information size: %u", length);
++		DIAG_ERR("Unexpected HID information size: %u", length);
+ 		hids_prep_error(hogp, -ENOTSUP);
+ 		return BT_GATT_ITER_STOP;
+ 	}
+@@ -795,7 +797,7 @@ static int hid_sci_handles_assign(struct bt_gatt_dm *dm, struct bt_hogp *hogp)
+ 	}
+ 
+ 	if (!gatt_chrc || hogp->handlers.sci_info == 0) {
+-		LOG_ERR("Invalid SCI configuration on HID service."
++		DIAG_ERR("Invalid SCI configuration on HID service."
+ 			"Characteristics partially missing.");
+ 		return -EINVAL;
+ 	}
+@@ -803,18 +805,18 @@ static int hid_sci_handles_assign(struct bt_gatt_dm *dm, struct bt_hogp *hogp)
+ 	chrc_val = bt_gatt_dm_attr_chrc_val(gatt_chrc);
+ 	__ASSERT_NO_MSG(chrc_val);
+ 	if ((chrc_val->properties & BT_GATT_CHRC_READ) == 0U) {
+-		LOG_ERR("SCI Mode characteristic missing read property.");
++		DIAG_ERR("SCI Mode characteristic missing read property.");
+ 		return -EINVAL;
+ 	}
+ 	if ((chrc_val->properties & BT_GATT_CHRC_NOTIFY) == 0U) {
+-		LOG_ERR("SCI Mode characteristic missing notify property.");
++		DIAG_ERR("SCI Mode characteristic missing notify property.");
+ 		return -EINVAL;
+ 	}
+ 
+ 	LOG_DBG("SCI Mode characteristic found.");
+ 	gatt_desc = bt_gatt_dm_desc_by_uuid(dm, gatt_chrc, BT_UUID_HIDS_SCI_MODE);
+ 	if (!gatt_desc) {
+-		LOG_ERR("SCI Mode characteristic value not found.");
++		DIAG_ERR("SCI Mode characteristic value not found.");
+ 		return -EINVAL;
+ 	}
+ 
+@@ -822,7 +824,7 @@ static int hid_sci_handles_assign(struct bt_gatt_dm *dm, struct bt_hogp *hogp)
+ 	hogp->handlers.sci_mode = gatt_desc->handle;
+ 	gatt_desc = bt_gatt_dm_desc_by_uuid(dm, gatt_chrc, BT_UUID_GATT_CCC);
+ 	if (!gatt_desc) {
+-		LOG_ERR("SCI Mode CCC descriptor not found.");
++		DIAG_ERR("SCI Mode CCC descriptor not found.");
+ 		return -EINVAL;
+ 	}
+ 
+@@ -870,7 +872,7 @@ static int handles_assign_internal(struct bt_gatt_dm *dm,
+ 	/* Control Point Characteristic (Mandatory) */
+ 	handle = chrc_value_handle_by_uuid(dm, BT_UUID_HIDS_CTRL_POINT);
+ 	if (handle == 0) {
+-		LOG_ERR("Missing HIDS CP characteristic.");
++		DIAG_ERR("Missing HIDS CP characteristic.");
+ 		return -EINVAL;
+ 	}
+ 	LOG_DBG("Found handle for HIDS CP characteristic: 0x%x.", handle);
+@@ -879,7 +881,7 @@ static int handles_assign_internal(struct bt_gatt_dm *dm,
+ 	/* HID Information Characteristic (Mandatory) */
+ 	handle = chrc_value_handle_by_uuid(dm, BT_UUID_HIDS_INFO);
+ 	if (handle == 0) {
+-		LOG_ERR("Missing HIDS Info characteristic.");
++		DIAG_ERR("Missing HIDS Info characteristic.");
+ 		return -EINVAL;
+ 	}
+ 	LOG_DBG("Found handle for HIDS Info characteristic: 0x%x.", handle);
+@@ -888,7 +890,7 @@ static int handles_assign_internal(struct bt_gatt_dm *dm,
+ 	/* HID Report Map Characteristic (Mandatory)  */
+ 	handle = chrc_value_handle_by_uuid(dm, BT_UUID_HIDS_REPORT_MAP);
+ 	if (handle == 0) {
+-		LOG_ERR("Missing Report Map characteristic.");
++		DIAG_ERR("Missing Report Map characteristic.");
+ 		return -EINVAL;
+ 	}
+ 	LOG_DBG("Found handle for Report Map characteristic: 0x%x.", handle);
+@@ -898,7 +900,7 @@ static int handles_assign_internal(struct bt_gatt_dm *dm,
+ 	/* HID SCI Info Characteristic  */
+ 	ret = hid_sci_handles_assign(dm, hogp);
+ 	if (ret) {
+-		LOG_ERR("Failed to assign SCI handles: %d", ret);
++		DIAG_ERR("Failed to assign SCI handles: %d", ret);
+ 		LOG_WRN("HID SCI will not be supported.");
+ 		invalidate_sci_handles(hogp);
+ 	}
+@@ -916,7 +918,7 @@ static int handles_assign_internal(struct bt_gatt_dm *dm,
+ 		ret = rep_new(hogp, &(hogp->rep_boot.mouse_inp),
+ 			      dm, gatt_chrc);
+ 		if (ret) {
+-			LOG_ERR("Report cannot be created.");
++			DIAG_ERR("Report cannot be created.");
+ 			return ret;
+ 		}
+ 		boot_protocol_required = true;
+@@ -937,13 +939,13 @@ static int handles_assign_internal(struct bt_gatt_dm *dm,
+ 		ret = rep_new(hogp, &(hogp->rep_boot.kbd_inp),
+ 			      dm, gatt_chrc);
+ 		if (ret) {
+-			LOG_ERR("KBD IN Report cannot be created.");
++			DIAG_ERR("KBD IN Report cannot be created.");
+ 			return ret;
+ 		}
+ 		ret = rep_new(hogp, &(hogp->rep_boot.kbd_out),
+ 			      dm, gatt_chrc_kbd);
+ 		if (ret) {
+-			LOG_ERR("KBD OUT Report cannot be created.");
++			DIAG_ERR("KBD OUT Report cannot be created.");
+ 			return ret;
+ 		}
+ 		boot_protocol_required = true;
+@@ -961,7 +963,7 @@ static int handles_assign_internal(struct bt_gatt_dm *dm,
+ 		LOG_DBG("HIDS Protocol Mode characteristic required.");
+ 		handle = chrc_value_handle_by_uuid(dm, BT_UUID_HIDS_PROTOCOL_MODE);
+ 		if (handle == 0) {
+-			LOG_ERR("Missing Protocol Mode characteristic.");
++			DIAG_ERR("Missing Protocol Mode characteristic.");
+ 			return -EINVAL;
+ 		}
+ 		LOG_DBG("Found handle for Protocol Mode characteristic.");
+@@ -984,13 +986,13 @@ static int handles_assign_internal(struct bt_gatt_dm *dm,
+ 	}
+ 	LOG_DBG("%u report(s) found", rep_count);
+ 	if (rep_count > UINT8_MAX) {
+-		LOG_ERR("Number of records cannot fit into 8 bit identifier.");
++		DIAG_ERR("Number of records cannot fit into 8 bit identifier.");
+ 		return -EINVAL;
+ 	}
+ 
+ 	hogp->rep_info = repptr_array_new(rep_count);
+ 	if (!(hogp->rep_info)) {
+-		LOG_ERR("Cannot create report pointers array.");
++		DIAG_ERR("Cannot create report pointers array.");
+ 		return -ENOMEM;
+ 	}
+ 	hogp->rep_count = (uint8_t)rep_count;
+@@ -1009,7 +1011,7 @@ static int handles_assign_internal(struct bt_gatt_dm *dm,
+ 				      dm,
+ 				      gatt_chrc);
+ 			if (ret) {
+-				LOG_ERR("Cannot create report, error: %d", ret);
++				DIAG_ERR("Cannot create report, error: %d", ret);
+ 				return ret;
+ 			}
+ 			++rep_count;
+@@ -1124,7 +1126,7 @@ static uint8_t rep_read_process(struct bt_conn *conn, uint8_t err,
+ 			   struct bt_hogp_rep_info,
+ 			   read_params);
+ 	if (!rep->read_cb) {
+-		LOG_ERR("No read callback present");
++		DIAG_ERR("No read callback present");
+ 		return BT_GATT_ITER_STOP;
+ 	}
+ 	if (length > UINT8_MAX) {
+@@ -1179,7 +1181,7 @@ static void rep_write_process(struct bt_conn *conn, uint8_t err,
+ 			   struct bt_hogp_rep_info,
+ 			   write_params);
+ 	if (!rep->write_cb) {
+-		LOG_ERR("No write callback present");
++		DIAG_ERR("No write callback present");
+ 		return;
+ 	}
+ 	bt_hogp_write_cb cb = rep->write_cb;
+@@ -1226,7 +1228,7 @@ static void rep_write_wo_rsp_process(struct bt_conn *conn, void *rep_ptr)
+ 	struct bt_hogp_rep_info *rep = rep_ptr;
+ 
+ 	if (!rep->write_cb) {
+-		LOG_ERR("No write callback present");
++		DIAG_ERR("No write callback present");
+ 		return;
+ 	}
+ 
+@@ -1296,7 +1298,7 @@ static uint8_t rep_notify_process(struct bt_conn *conn,
+ 			   struct bt_hogp_rep_info,
+ 			   notify_params);
+ 	if (!rep->notify_cb) {
+-		LOG_ERR("No notification callback present");
++		DIAG_ERR("No notification callback present");
+ 		return BT_GATT_ITER_STOP;
+ 	}
+ 	if (length > UINT8_MAX) {
+@@ -1344,12 +1346,12 @@ static uint8_t sci_mode_notify_process(struct bt_conn *conn,
+ 	}
+ 
+ 	if (!sci_mode_data->notify_cb) {
+-		LOG_ERR("No notification callback present");
++		DIAG_ERR("No notification callback present");
+ 		return BT_GATT_ITER_STOP;
+ 	}
+ 
+ 	if (length != sizeof(uint8_t)) {
+-		LOG_ERR("Unexpected SCI mode notification size: %u", length);
++		DIAG_ERR("Unexpected SCI mode notification size: %u", length);
+ 		return BT_GATT_ITER_STOP;
+ 	}
+ 
+@@ -1389,7 +1391,7 @@ int bt_hogp_rep_subscribe(struct bt_hogp *hogp,
+ 		rep->notify_params.ccc_handle);
+ 	err = bt_gatt_subscribe(hogp->conn, &rep->notify_params);
+ 	if (err) {
+-		LOG_ERR("Report notification subscribe error: %d.", err);
++		DIAG_ERR("Report notification subscribe error: %d.", err);
+ 		rep->notify_cb = NULL;
+ 		return err;
+ 	}
+@@ -1417,7 +1419,7 @@ int bt_hogp_sci_mode_subscribe(struct bt_hogp *hogp, bt_hogp_sci_mode_changed_cb
+ 	}
+ 
+ 	if (hogp->handlers.sci_mode == 0U) {
+-		LOG_ERR("HID device does not support SCI");
++		DIAG_ERR("HID device does not support SCI");
+ 		return -ENOTSUP;
+ 	}
+ 
+@@ -1436,7 +1438,7 @@ int bt_hogp_sci_mode_subscribe(struct bt_hogp *hogp, bt_hogp_sci_mode_changed_cb
+ 
+ 	err = bt_gatt_subscribe(hogp->conn, params);
+ 	if (err) {
+-		LOG_ERR("Report notification subscribe error: %d.", err);
++		DIAG_ERR("Report notification subscribe error: %d.", err);
+ 		hogp->sci_mode_data.notify_cb = NULL;
+ 		return err;
+ 	}
+@@ -1451,7 +1453,7 @@ int bt_hogp_sci_mode_unsubscribe(struct bt_hogp *hogp)
+ 	}
+ 
+ 	if (hogp->handlers.sci_mode == 0U) {
+-		LOG_ERR("HID device does not support SCI");
++		DIAG_ERR("HID device does not support SCI");
+ 		return -ENOTSUP;
+ 	}
+ 
+@@ -1483,7 +1485,7 @@ static uint8_t map_read_process(struct bt_conn *conn, uint8_t err,
+ 
+ 	hogp = CONTAINER_OF(params, struct bt_hogp, read_params);
+ 	if (!hogp->map_cb) {
+-		LOG_ERR("No map read callback present");
++		DIAG_ERR("No map read callback present");
+ 		return BT_GATT_ITER_STOP;
+ 	}
+ 
+@@ -1547,9 +1549,9 @@ static uint8_t pm_update_process(struct bt_conn *conn, uint8_t err,
+ 	hogp = CONTAINER_OF(params, struct bt_hogp, read_params);
+ 	k_sem_give(&hogp->read_params_sem);
+ 	if (err || !data) {
+-		LOG_ERR("PM read error");
++		DIAG_ERR("PM read error");
+ 	} else if (length != 1) {
+-		LOG_ERR("Unexpected PM size");
++		DIAG_ERR("Unexpected PM size");
+ 	} else {
+ 		hogp->pm = (enum bt_hids_pm)((uint8_t *)data)[0];
+ 	}
+@@ -1670,7 +1672,7 @@ static uint8_t sci_mode_read_process(struct bt_conn *conn, uint8_t err,
+ 	k_sem_give(&hogp->read_params_sem);
+ 
+ 	if (!sci_mode_data->read_cb) {
+-		LOG_ERR("No SCI mode read callback present");
++		DIAG_ERR("No SCI mode read callback present");
+ 		return BT_GATT_ITER_STOP;
+ 	}
+ 
+@@ -1678,12 +1680,12 @@ static uint8_t sci_mode_read_process(struct bt_conn *conn, uint8_t err,
+ 
+ 
+ 	if (err) {
+-		LOG_ERR("HID SCI mode read error");
++		DIAG_ERR("HID SCI mode read error");
+ 		cb(hogp, err, BT_HIDS_SCI_MODE_NONE);
+ 		return BT_GATT_ITER_STOP;
+ 	}
+ 	if (length != sizeof(uint8_t) || !data) {
+-		LOG_ERR("Unexpected HID SCI mode size: %u", length);
++		DIAG_ERR("Unexpected HID SCI mode size: %u", length);
+ 		cb(hogp, -ENOTSUP, BT_HIDS_SCI_MODE_NONE);
+ 		return BT_GATT_ITER_STOP;
+ 	}
+@@ -1706,7 +1708,7 @@ int bt_hogp_sci_mode_read(struct bt_hogp *hogp, bt_hogp_sci_mode_read_cb func)
+ 	}
+ 
+ 	if (hogp->handlers.sci_mode == 0U || hogp->handlers.sci_mode_ccc == 0U) {
+-		LOG_ERR("SCI mode handles not assigned");
++		DIAG_ERR("SCI mode handles not assigned");
+ 		return -ENOTSUP;
+ 	}
+ 
+@@ -1747,7 +1749,7 @@ int bt_hogp_sci_mode_req(struct bt_hogp *hogp, enum bt_hids_sci_mode_value mode)
+ 	}
+ 
+ 	if (hogp->handlers.sci_mode == 0U) {
+-		LOG_ERR("HID Device does not support SCI");
++		DIAG_ERR("HID Device does not support SCI");
+ 		return -ENOTSUP;
+ 	}
+ 
+@@ -1760,7 +1762,7 @@ int bt_hogp_sci_mode_req(struct bt_hogp *hogp, enum bt_hids_sci_mode_value mode)
+ 		break;
+ 	case BT_HIDS_SCI_MODE_LOW_POWER:
+ 		if (!bt_hogp_sci_low_power_mode_supported(hogp)) {
+-			LOG_ERR("HID Device does not support SCI Low Power mode");
++			DIAG_ERR("HID Device does not support SCI Low Power mode");
+ 			return -ENOTSUP;
+ 		}
+ 		data = (uint8_t)BT_HIDS_CP_EVT_HOST_SCI_LOW_POWER_REQ;
+@@ -1786,7 +1788,7 @@ int bt_hogp_sci_info_get(struct bt_hogp *hogp, struct bt_hogp_sci_info *sci_info
+ 	}
+ 
+ 	if (hogp->handlers.sci_info == 0U) {
+-		LOG_ERR("SCI information handle not assigned");
++		DIAG_ERR("SCI information handle not assigned");
+ 		return -EINVAL;
+ 	}
+ 

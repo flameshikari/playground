@@ -1,0 +1,109 @@
+diff --git a/custom_components/yandex_dialogs/__init__.py b/custom_components/yandex_dialogs/__init__.py
+index 402ff4d..48971fb 100644
+--- a/custom_components/yandex_dialogs/__init__.py
++++ b/custom_components/yandex_dialogs/__init__.py
+@@ -4,7 +4,7 @@ from typing import Callable
+ 
+ import voluptuous as vol
+ from aiohttp import web
+-from homeassistant.components.http import HomeAssistantView
++from homeassistant.components.http import HomeAssistantView, KEY_HASS
+ from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry
+ from homeassistant.core import Event, HomeAssistant
+ from homeassistant.helpers import config_validation as cv
+@@ -138,7 +138,7 @@ class YandexDialog(HomeAssistantView):
+                 data = self.dialogs.pop(command)
+                 return web_response(**data)
+ 
+-            hass: HomeAssistant = request.app["hass"]
++            hass: HomeAssistant = request.app[KEY_HASS]
+ 
+             if self.handler:
+                 data = await hass.async_add_executor_job(
+diff --git a/custom_components/yandex_dialogs/utils.py b/custom_components/yandex_dialogs/utils.py
+index 74f8174..5676632 100644
+--- a/custom_components/yandex_dialogs/utils.py
++++ b/custom_components/yandex_dialogs/utils.py
+@@ -23,20 +23,20 @@ async def create_dialog(
+ 
+         # check if skill exists
+         r = await session.get(INDEX)
+-        if r.status != 200:
++        if not 200 <= r.status < 300:
+             return {"error": "Ошибка при проверке авторизации:\n" + await r.text()}
+ 
+         data = await r.text()
+         m = re.search(r'"secretkey":"(.+?)"', data)
+         headers = {"x-csrf-token": m[1]}
+ 
+-        r = await session.get(f"{INDEX}/api/snapshot", headers=headers)
+-        if r.status != 200:
++        r = await session.get(f"{INDEX}/app-store-api/snapshot", headers=headers)
++        if not 200 <= r.status < 300:
+             return {"error": "Ошибка при чтении списка навыков:\n" + await r.text()}
+ 
+         data = await r.json()
+         for skill in data["result"]["skills"]:
+-            if skill["name"] == name or skill["draft"]["name"] == name:
++            if skill.get("name") == name or (skill.get("draft") or {}).get("name") == name:
+                 url = f"{INDEX}/skills/{skill['id']}"
+                 _LOGGER.debug(f"Навык уже существует: {url}")
+                 return {"error": "Навык уже существует", "url": url}
+@@ -52,20 +52,20 @@ async def create_dialog(
+                 "appName": name,
+             },
+         )
+-        if r.status != 200:
++        if not 200 <= r.status < 300:
+             return {"error": "Ошибка при создании навыка:\n" + await r.text()}
+ 
+         data = await r.json()
+-        skill_id = data["result"]["skill_id"]
++        skill_id = data["result"].get("id") or data["result"]["skill_id"]
+         skill_url = f"{INDEX}/skills/{skill_id}"
+ 
+         filename = path.join(path.dirname(path.abspath(__file__)), "logo.png")
+         r = await session.post(
+-            f"{INDEX}/api/skills/{skill_id}/logo",
++            f"{INDEX}/app-store-api/apps/{skill_id}/draft/upload-logo?channel=aliceSkill",
+             headers=headers,
+             data={"file": open(filename, "rb")},
+         )
+-        if r.status != 201:
++        if not 200 <= r.status < 300:
+             return {
+                 "error": "Ошибка при добавлении иконки:\n" + await r.text(),
+                 "url": skill_url,
+@@ -114,7 +114,7 @@ async def create_dialog(
+             headers=headers,
+             json=payload,
+         )
+-        if r.status != 200:
++        if not 200 <= r.status < 300:
+             return {
+                 "error": "Ошибка при настроке навыка:\n" + await r.text(),
+                 "url": skill_url,
+@@ -130,9 +130,9 @@ async def create_dialog(
+             "isAnonymousUser": False,
+         }
+         r = await session.post(
+-            f"{INDEX}/api/skills/{skill_id}/message", headers=headers, json=payload
++            f"{INDEX}/app-store-api/apps/{skill_id}/testing/message?channel=aliceSkill", headers=headers, json=payload
+         )
+-        if r.status != 201:
++        if not 200 <= r.status < 300:
+             return {
+                 "error": "Ошибка получения статуса:\n" + await r.text(),
+                 "url": skill_url,
+@@ -151,9 +151,9 @@ async def create_dialog(
+ 
+         # publish skill
+         r = await session.post(
+-            f"{INDEX}/api/skills/{skill_id}/release", headers=headers
++            f"{INDEX}/app-store-api/apps/{skill_id}/draft/request-deploy?channel=aliceSkill", headers=headers
+         )
+-        if r.status != 201:
++        if not 200 <= r.status < 300:
+             return {
+                 "error": "Ошибка публикации навыка:\n" + await r.text(),
+                 "url": skill_url,

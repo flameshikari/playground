@@ -1,10 +1,11 @@
 services:
   ps2smb:
-    image: flameshikari/ps2smb
     container_name: ps2smb
     build: .
+    environment:
+      - OPL_PASSWORD
     volumes:
       - ${OPL_DIR:-./opl}:/mnt/opl
     ports:
       - ${PORT:-445}:1445
-      - 8080:8080
+      - 127.0.0.1:8080:8080

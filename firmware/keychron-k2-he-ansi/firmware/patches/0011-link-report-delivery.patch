@@ -1,0 +1,428 @@
+diff --git a/keyboards/keychron/common/wireless/lkbt51.c b/keyboards/keychron/common/wireless/lkbt51.c
+index 0df8a95..af394b2 100644
+--- a/keyboards/keychron/common/wireless/lkbt51.c
++++ b/keyboards/keychron/common/wireless/lkbt51.c
+@@ -797,27 +797,27 @@ void lkbt51_dfu_rx(uint8_t* data, uint8_t length) {
+ }
+ 
+ static void ack_handler(uint8_t* data, uint8_t len) {
++    uint8_t type;
+     switch (data[1]) {
+-        case LKBT51_CMD_SEND_KB:
+-        case LKBT51_CMD_SEND_KB_NKRO:
+-        case LKBT51_CMD_SEND_CONSUMER:
+-        case LKBT51_CMD_SEND_SYSTEM:
+-        case LKBT51_CMD_SEND_MOUSE:
+-            switch (data[2]) {
+-                case ACK_SUCCESS:
+-                    report_buffer_set_retry(0);
+-                    report_buffer_set_inverval(connection_interval);
+-                    break;
+-                case ACK_FIFO_HALF_WARNING:
+-                    report_buffer_set_retry(0);
+-                    report_buffer_set_inverval(connection_interval + 5);
+-                    break;
+-                case ACK_FIFO_FULL_ERROR:
+-                    report_buffer_set_inverval(connection_interval + 10);
+-                    break;
+-            }
++        case LKBT51_CMD_SEND_KB:       type = REPORT_TYPE_KB; break;
++        case LKBT51_CMD_SEND_KB_NKRO:  type = REPORT_TYPE_NKRO; break;
++        case LKBT51_CMD_SEND_CONSUMER: type = REPORT_TYPE_CONSUMER; break;
++        // System and mouse reports bypass this queue.
++        default: return;
++    }
++
++    uint8_t status = data[2];
++    if (!report_buffer_ack(type, status == ACK_SUCCESS || status == ACK_FIFO_HALF_WARNING)) return;
++    switch (status) {
++        case ACK_SUCCESS:
++            report_buffer_set_inverval(connection_interval);
+             break;
+-        default:
++        case ACK_FIFO_HALF_WARNING:
++            report_buffer_set_inverval(connection_interval + 5);
++            break;
++        case ACK_FIFO_FULL_ERROR:
++            ++link_stats.fifo_full;
++            report_buffer_set_inverval(connection_interval + 10);
+             break;
+     }
+ }
+diff --git a/keyboards/keychron/common/wireless/report_buffer.c b/keyboards/keychron/common/wireless/report_buffer.c
+index b1e8e30..f6a8cf0 100644
+--- a/keyboards/keychron/common/wireless/report_buffer.c
++++ b/keyboards/keychron/common/wireless/report_buffer.c
+@@ -18,6 +18,7 @@
+ #include "report_buffer.h"
+ #include "wireless.h"
+ #include "lpm.h"
++#include "transport.h"
+ 
+ /* The report buffer is mainly used to fix key press lost issue of macro
+  * when wireless module fifo isn't large enough. The maximun macro
+@@ -48,48 +49,78 @@ uint8_t report_interval = DEFAULT_2P4G_REPORT_INVERVAL_MS;
+ uint8_t report_interval = DEFAULT_BLE_REPORT_INVERVAL_MS;
+ #endif
+ 
+-static uint32_t report_timer_buffer = 0;
+-uint32_t        retry_time_buffer   = 0;
+-report_buffer_t report_buffer_queue[REPORT_BUFFER_QUEUE_SIZE];
+-uint16_t        report_buffer_queue_head;
+-uint16_t        report_buffer_queue_tail;
+-report_buffer_t kb_rpt;
+-uint8_t         retry = 0;
+-
+-void report_buffer_task(void);
++link_stats_t link_stats;
++static uint32_t report_timer_buffer;
++static report_buffer_t report_buffer_queue[REPORT_BUFFER_QUEUE_SIZE];
++static uint16_t head, tail;
++
++// One active transfer. Keep the final attempt outstanding until its ACK window
++// closes. A delayed snapshot never takes precedence over fresh input.
++static report_buffer_t active;
++static uint8_t attempts_left;
++static bool resyncing;
++// Probe quickly for a short stall, then back off for a longer interruption.
++// Bound the total time so a missing ACK cannot keep the keyboard awake.
++enum { RESYNC_ATTEMPTS = 20, FAST_ATTEMPTS = 10 };
++typedef struct {
++    report_buffer_t report;
++    uint32_t sent_at;
++    uint8_t remaining;
++} resync_t;
++static resync_t pending[REPORT_TYPE_COUNT];
+ 
+ void report_buffer_init(void) {
+-    // Initialise the report queue
+-    //memset(&report_buffer_queue, 0, sizeof(report_buffer_queue));
+-    report_buffer_queue_head = 0;
+-    report_buffer_queue_tail = 0;
+-    retry                    = 0;
+-    report_timer_buffer      = timer_read32();
++    head = tail = 0;
++    attempts_left = 0;
++    memset(pending, 0, sizeof(pending));
++    report_timer_buffer = timer_read32();
+ }
+ 
+-bool report_buffer_enqueue(report_buffer_t *report) {
+-    uint16_t next = (report_buffer_queue_head + 1) % REPORT_BUFFER_QUEUE_SIZE;
+-    if (next == report_buffer_queue_tail) {
+-        return false;
++static uint16_t next_slot(uint16_t slot) {
++    return (slot + 1) % REPORT_BUFFER_QUEUE_SIZE;
++}
++
++// At saturation keep only the latest state of each other report type, in
++// order. Never discard the arriving state: it may be the only key-up.
++static void compact_queue(uint8_t incoming) {
++    uint16_t last[REPORT_TYPE_COUNT];
++    for (uint16_t i = tail; i != head; i = next_slot(i)) {
++        last[report_buffer_queue[i].type] = i;
++    }
++    uint16_t dst = tail;
++    for (uint16_t i = tail; i != head; i = next_slot(i)) {
++        uint8_t type = report_buffer_queue[i].type;
++        if (type != incoming && last[type] == i) {
++            report_buffer_queue[dst] = report_buffer_queue[i];
++            dst = next_slot(dst);
++        }
+     }
++    head = dst;
++    link_count(&link_stats.overflows);
++}
+ 
+-    report_buffer_queue[report_buffer_queue_head] = *report;
+-    report_buffer_queue_head                      = next;
++bool report_buffer_enqueue(report_buffer_t *report) {
++    uint8_t type = report->type;
++    if (type == REPORT_TYPE_NONE || type >= REPORT_TYPE_COUNT) return false;
++    pending[type].remaining = 0;
++    if (next_slot(head) == tail) compact_queue(type);
++
++    report_buffer_queue[head] = *report;
++    head = next_slot(head);
++    uint16_t depth = (head + REPORT_BUFFER_QUEUE_SIZE - tail) % REPORT_BUFFER_QUEUE_SIZE;
++    if (depth > link_stats.peak_depth) link_stats.peak_depth = depth;
+     return true;
+ }
+ 
+-inline bool report_buffer_dequeue(report_buffer_t *report) {
+-    if (report_buffer_queue_head == report_buffer_queue_tail) {
+-        return false;
+-    }
+-
+-    *report                  = report_buffer_queue[report_buffer_queue_tail];
+-    report_buffer_queue_tail = (report_buffer_queue_tail + 1) % REPORT_BUFFER_QUEUE_SIZE;
++bool report_buffer_dequeue(report_buffer_t *report) {
++    if (head == tail) return false;
++    *report = report_buffer_queue[tail];
++    tail = next_slot(tail);
+     return true;
+ }
+ 
+-bool report_buffer_is_empty() {
+-    return report_buffer_queue_head == report_buffer_queue_tail;
++bool report_buffer_is_empty(void) {
++    return head == tail;
+ }
+ 
+ void report_buffer_update_timer(void) {
+@@ -105,46 +136,91 @@ void report_buffer_set_inverval(uint8_t interval) {
+ }
+ 
+ uint8_t report_buffer_get_retry(void) {
+-    return retry;
++    if (attempts_left) return attempts_left;
++    for (uint8_t i = 1; i < REPORT_TYPE_COUNT; ++i) {
++        if (pending[i].remaining) return 1;
++    }
++    return 0;
++}
++
++bool report_buffer_ack(uint8_t type, bool accepted) {
++    if (!attempts_left || active.type != type) {
++        link_count(&link_stats.ignored_acks);
++        return false;
++    }
++    if (accepted) {
++        attempts_left = 0;
++        if (resyncing) pending[type].remaining = 0;
++    }
++    return true;
+ }
+ 
+-void report_buffer_set_retry(uint8_t times) {
+-    retry = times;
++static void schedule_resync(void) {
++    link_count(&link_stats.exhausted);
++    if (get_transport() != TRANSPORT_P2P4) return;
++    // Never replay a media action late. A zero report releases the control.
++    if (active.type == REPORT_TYPE_CONSUMER && active.consumer) return;
++    for (uint16_t i = tail; i != head; i = next_slot(i)) {
++        if (report_buffer_queue[i].type == active.type) return;
++    }
++    pending[active.type] = (resync_t){active, report_timer_buffer, RESYNC_ATTEMPTS};
+ }
+ 
+-void report_buffer_task(void) {
+-    if ((wireless_get_state() == WT_CONNECTED || (wireless_get_state() == WT_PARING && is_wireless_pin_code_entry()) )
+-    && (!report_buffer_is_empty() || retry) && report_buffer_next_inverval()) {
+-        bool pending_data = false;
+-
+-        if (retry == 0) {
+-            if (report_buffer_dequeue(&kb_rpt) && kb_rpt.type != REPORT_TYPE_NONE) {
+-                if (timer_read32() > 2) {
+-                    pending_data      = true;
+-                    retry             = RETPORT_RETRY_COUNT;
+-                    retry_time_buffer = timer_read32();
+-                }
+-            }
+-        } else {
+-            if (timer_elapsed32(retry_time_buffer) > REPORT_BUFFER_RETRY_INTERVAL) {
+-                pending_data = true;
+-                --retry;
+-                retry_time_buffer = timer_read32();
+-            }
+-        }
++static bool start_resync(void) {
++    for (uint8_t i = 1; i < REPORT_TYPE_COUNT; ++i) {
++        resync_t *slot = &pending[i];
++        uint16_t delay = slot->remaining > RESYNC_ATTEMPTS - FAST_ATTEMPTS ? 50 : 500;
++        if (!slot->remaining || timer_elapsed32(slot->sent_at) < delay) continue;
++        --slot->remaining;
++        slot->sent_at = timer_read32();
++        active = slot->report;
++        link_count(&link_stats.resyncs);
++        return true;
++    }
++    return false;
++}
+ 
+-        if (pending_data) {
++static void send_active(void) {
++    switch (active.type) {
++        case REPORT_TYPE_KB:
++            wireless_transport.send_keyboard(&active.keyboard.mods);
++            break;
+ #if defined(NKRO_ENABLE) && defined(WIRELESS_NKRO_ENABLE)
+-            if (kb_rpt.type == REPORT_TYPE_NKRO && wireless_transport.send_nkro) {
+-                wireless_transport.send_nkro(&kb_rpt.nkro.mods);
+-            } else if (kb_rpt.type == REPORT_TYPE_KB && wireless_transport.send_keyboard)
+-                wireless_transport.send_keyboard(&kb_rpt.keyboard.mods);
+-#else
+-            if (kb_rpt.type == REPORT_TYPE_KB && wireless_transport.send_keyboard) wireless_transport.send_keyboard(&kb_rpt.keyboard.mods);
++        case REPORT_TYPE_NKRO:
++            wireless_transport.send_nkro(&active.nkro.mods);
++            break;
+ #endif
+-            if (kb_rpt.type == REPORT_TYPE_CONSUMER && wireless_transport.send_consumer) wireless_transport.send_consumer(kb_rpt.consumer);
+-            report_timer_buffer = timer_read32();
+-            lpm_timer_reset();
++        case REPORT_TYPE_CONSUMER:
++            wireless_transport.send_consumer(active.consumer);
++            break;
++    }
++    report_buffer_update_timer();
++    lpm_timer_reset();
++}
++
++void report_buffer_task(void) {
++    wt_state_t state = wireless_get_state();
++    if (state != WT_CONNECTED && !(state == WT_PARING && is_wireless_pin_code_entry())) return;
++    if (!report_buffer_next_inverval()) return;
++
++    if (attempts_left) {
++        if (timer_elapsed32(report_timer_buffer) <= REPORT_BUFFER_RETRY_INTERVAL) return;
++        if (--attempts_left) {
++            ++link_stats.retries;
++            send_active();
++            return;
+         }
++        if (!resyncing) schedule_resync();
++    }
++
++    if (report_buffer_dequeue(&active)) {
++        resyncing = false;
++        attempts_left = RETPORT_RETRY_COUNT + 1;
++    } else if (start_resync()) {
++        resyncing = true;
++        attempts_left = 1;
++    } else {
++        return;
+     }
++    send_active();
+ }
+diff --git a/keyboards/keychron/common/wireless/report_buffer.h b/keyboards/keychron/common/wireless/report_buffer.h
+index 413c438..858caa4 100644
+--- a/keyboards/keychron/common/wireless/report_buffer.h
++++ b/keyboards/keychron/common/wireless/report_buffer.h
+@@ -38,6 +38,7 @@ enum {
+     REPORT_TYPE_KB,
+     REPORT_TYPE_NKRO,
+     REPORT_TYPE_CONSUMER,
++    REPORT_TYPE_COUNT,
+ };
+ 
+ typedef struct {
+@@ -57,5 +58,18 @@ void    report_buffer_update_timer(void);
+ bool    report_buffer_next_inverval(void);
+ void    report_buffer_set_inverval(uint8_t interval);
+ uint8_t report_buffer_get_retry(void);
+-void    report_buffer_set_retry(uint8_t times);
++bool    report_buffer_ack(uint8_t type, bool accepted);
+ void    report_buffer_task(void);
++
++// Cumulative in RAM. No report contents are exposed to the diagnostic client.
++typedef struct {
++    uint32_t retries, fifo_full, slow_scans;
++    uint16_t exhausted, resyncs, overflows, ignored_acks;
++    uint16_t resets, disconnects, peak_depth, max_scan_ms;
++} link_stats_t;
++
++extern link_stats_t link_stats;
++
++static inline void link_count(uint16_t *value) {
++    if (*value < UINT16_MAX) ++*value;
++}
+diff --git a/keyboards/keychron/common/wireless/wireless.c b/keyboards/keychron/common/wireless/wireless.c
+index 5dae885..245f10a 100644
+--- a/keyboards/keychron/common/wireless/wireless.c
++++ b/keyboards/keychron/common/wireless/wireless.c
+@@ -31,10 +31,6 @@
+ 
+ extern uint8_t         pairing_indication;
+ extern host_driver_t   chibios_driver;
+-extern report_buffer_t kb_rpt;
+-extern uint32_t        retry_time_buffer;
+-extern uint8_t         retry;
+-
+ static uint8_t host_index = 0;
+ static uint8_t led_state  = 0;
+ 
+@@ -236,12 +232,14 @@ void wireless_connect_ex(uint8_t host_idx, uint16_t timeout) {
+ /* Initiate a disconnection */
+ void wireless_disconnect(void) {
+     kc_printf("wireless_disconnect\n\r");
++    report_buffer_init();
+     if (wireless_transport.disconnect) wireless_transport.disconnect();
+ }
+ 
+ /* Called when the BT device is reset. */
+ static void wireless_enter_reset(uint8_t reason) {
+     kc_printf("wireless_enter_reset\n\r");
++    report_buffer_init();
+     wireless_state = WT_RESET;
+     wireless_enter_reset_kb(reason);
+ }
+@@ -281,12 +279,25 @@ static void wireless_enter_reconnecting(uint8_t host_idx) {
+ static void wireless_enter_connected(uint8_t host_idx) {
+     kc_printf("wireless_connected %d\n\r", host_idx);
+ 
++    if (get_transport() == TRANSPORT_USB) return;
++    report_buffer_init();
+     wireless_state = WT_CONNECTED;
+     indicator_set(wireless_state, host_idx);
+     host_index = host_idx;
+ 
+     clear_keyboard();
+ 
++    // QMK suppresses unchanged reports. Explicitly release both endpoints
++    // when a new Link session follows an interrupted transfer.
++    if (get_transport() == TRANSPORT_P2P4) {
++        report_buffer_t empty = {.type = REPORT_TYPE_KB};
++        report_buffer_enqueue(&empty);
++#if defined(NKRO_ENABLE) && defined(WIRELESS_NKRO_ENABLE)
++        empty.type = REPORT_TYPE_NKRO;
++        report_buffer_enqueue(&empty);
++#endif
++    }
++
+     /* Enable NKRO since it may be disabled in pin code entry */
+ #if defined(NKRO_ENABLE) && !defined(WIRELESS_NKRO_ENABLE)
+     keymap_config.nkro = false;
+@@ -314,6 +325,7 @@ static void wireless_enter_disconnected(uint8_t host_idx, uint8_t reason) {
+     wireless_state = WT_DISCONNECTED;
+ 
+     if (previous_state == WT_CONNECTED) {
++        link_count(&link_stats.disconnects);
+         lpm_timer_reset();
+         indicator_set(WT_SUSPEND, host_idx);
+     } else {
+@@ -328,7 +340,6 @@ static void wireless_enter_disconnected(uint8_t host_idx, uint8_t reason) {
+ #ifndef DISABLE_REPORT_BUFFER
+     report_buffer_init();
+ #endif
+-    retry = 0;
+     wireless_enter_disconnected_kb(host_idx, reason);
+ 
+     indicator_battery_low_enable(false);
+@@ -367,6 +378,7 @@ static void wireless_enter_sleep(void) {
+     led_state          = 0;
+     if (get_transport() & TRANSPORT_WIRELESS) led_update_kb((led_t)led_state);
+ 
++    report_buffer_init();
+     wireless_state = WT_SUSPEND;
+     if (prev_state == WT_CONNECTED || prev_state == WT_PARING) {
+         kc_printf("WT_SUSPEND\n\r");
+@@ -472,14 +484,10 @@ void wireless_send_system(uint16_t data) {
+ void wireless_send_consumer(uint16_t data) {
+     if (wireless_state == WT_CONNECTED) {
+ #ifndef DISABLE_REPORT_BUFFER
+-        if (report_buffer_is_empty() && report_buffer_next_inverval()) {
+-            if (wireless_transport.send_consumer) wireless_transport.send_consumer(data);
+-            report_buffer_update_timer();
+-        } else {
+-            report_buffer_t report_buffer;
+-            report_buffer.type     = REPORT_TYPE_CONSUMER;
+-            report_buffer.consumer = data;
+-            report_buffer_enqueue(&report_buffer);
++        if (wireless_transport.send_consumer) {
++            report_buffer_t report = {.type = REPORT_TYPE_CONSUMER, .consumer = data};
++            report_buffer_enqueue(&report);
++            report_buffer_task();
+         }
+ #else
+         if (wireless_transport.send_consumer) wireless_transport.send_consumer(data);

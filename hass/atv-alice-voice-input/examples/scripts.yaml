@@ -1,0 +1,14 @@
+# Merge into scripts.yaml. Replace station and skill with your own values.
+atv_alice_voice_input:
+  alias: Alice voice input for Android TV
+  mode: restart
+  sequence:
+    - action: atv_alice_voice_input.listen
+      data:
+        station: media_player.yandex_station_example
+        skill: your_skill_name
+        prompt: "{{ ['Что ищете?', 'Диктуйте', 'Что найти?', 'Слушаю'] | random }}"
+        request_id: "{{ request_id | default('') }}"
+      response_variable: reply
+    - stop: Return the text to Android
+      response_variable: reply

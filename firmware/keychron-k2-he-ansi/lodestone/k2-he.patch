@@ -1,0 +1,181 @@
+diff --git a/src/lib/panels/Lighting.svelte b/src/lib/panels/Lighting.svelte
+index 3c75c3d..2f4a11a 100644
+--- a/src/lib/panels/Lighting.svelte
++++ b/src/lib/panels/Lighting.svelte
+@@ -23,6 +23,7 @@
+     VIA_CHANNEL,
+     matrixRgb,
+     type HSV,
++    type FirmwareEffect,
+     type Indicators,
+     type MatrixLighting,
+     type MixedEffect,
+@@ -57,6 +58,8 @@
+     }
+     return false;
+   });
++  let firmwareEffects = $state.raw<FirmwareEffect[]>([]);
++  const selectedFirmwareEffect = $derived(firmwareEffects.find((e) => e.value === lighting?.effect));
+   let menuEditor = $state<MenuEditor>();
+   let readingMenus = $state(false);
+   const indicatorsList = ['Num Lock', 'Caps Lock', 'Scroll Lock', 'Compose', 'Kana'];
+@@ -107,6 +110,9 @@
+     loading = true;
+     clearTimeout(timer);
+     await save();
++    if (initial && definition.vendorId === 0x3434 && definition.productId === 0x0e20) {
++      firmwareEffects = await rgb.firmwareEffects().catch(() => []);
++    }
+     lighting = await attempt('Read RGB matrix', () => matrix.read());
+     if (lighting?.effect) {
+       lastEffect = session.lastEffect = lighting.effect;
+@@ -307,9 +313,9 @@
+             Effect
+             <select value={lighting.effect} disabled={loading} onchange={(e) => effect(Number(e.currentTarget.value))}>
+               <option value={0}>Off</option>
+-              {#each effects as { name, value } (value)}<option {value}>{name}</option>{/each}
++              {#each [...effects, ...firmwareEffects] as { name, value } (value)}<option {value}>{name}</option>{/each}
+               {#if custom}<option value={PER_KEY_MODE}>Per-key color</option><option value={MIXED_MODE}>Mixed effects</option>{/if}
+-              {#if lighting.effect && !effects.some(({ value }) => value === lighting!.effect) && !(custom && [PER_KEY_MODE, MIXED_MODE].includes(lighting.effect))}
++              {#if lighting.effect && !selectedFirmwareEffect && !effects.some(({ value }) => value === lighting!.effect) && !(custom && [PER_KEY_MODE, MIXED_MODE].includes(lighting.effect))}
+                 <option value={lighting.effect}>Effect {lighting.effect}</option>
+               {/if}
+             </select>
+@@ -329,7 +335,7 @@
+               <output>{Math.round((lighting.brightness / 255) * 100)}%</output>
+             </span>
+           </label>
+-          {#if lighting.effect !== MIXED_MODE}
++          {#if lighting.effect !== MIXED_MODE && (!selectedFirmwareEffect || selectedFirmwareEffect.flags & 1)}
+             <label class="field">
+               Effect speed
+               <span class="range">
+@@ -350,7 +356,7 @@
+           <p class="muted">Each region has its own colors and speed. Set these in the mixed effects editor.</p>
+         {:else if lighting.effect === PER_KEY_MODE}
+           <p class="muted">Each key uses its own color from the palette editor.</p>
+-        {:else}
++        {:else if !selectedFirmwareEffect}
+           <fieldset class="picker" disabled={loading}>
+             <HsvPicker
+               label="Effect color"
+diff --git a/src/lib/protocol/rgb.test.ts b/src/lib/protocol/rgb.test.ts
+index 23f6859..d430d67 100644
+--- a/src/lib/protocol/rgb.test.ts
++++ b/src/lib/protocol/rgb.test.ts
+@@ -176,3 +176,24 @@ describe('Keychron 0xA8 lighting', () => {
+     expect(await api.indicators()).toEqual({ supported: 2, disabled: 2, color: [200, 180, 128] });
+   });
+ });
++
++describe('K2 HE firmware effect catalogue', () => {
++  test('reads both effects and tolerates older firmware', async () => {
++    const t = {
++      label: 'K2',
++      close: async () => {},
++      request: async (args: ArrayLike<number>) => {
++        const index = args[2];
++        const data = new Uint8Array(32);
++        data.set([0xa8, 0xe0, 0x4b, 1, index, 2, 25 + index, 3]);
++        data.set(new TextEncoder().encode(index ? 'Fire Burst' : 'Digital Rain + Wave'), 8);
++        return data;
++      },
++    };
++    expect(await new KeychronRgbApi(t).firmwareEffects()).toEqual([
++      { name: 'Digital Rain + Wave', value: 25, flags: 3 },
++      { name: 'Fire Burst', value: 26, flags: 3 },
++    ]);
++    expect(await new KeychronRgbApi({ ...t, request: async () => Uint8Array.of(0xff) }).firmwareEffects()).toEqual([]);
++  });
++});
+diff --git a/src/lib/protocol/rgb.ts b/src/lib/protocol/rgb.ts
+index 039f5ba..02d7d26 100644
+--- a/src/lib/protocol/rgb.ts
++++ b/src/lib/protocol/rgb.ts
+@@ -152,6 +152,12 @@ async function writeRuns<T>(changes: ReadonlyMap<number, T>, max: number, write:
+ 
+ type MixedInfo = { readonly regionCount: number; readonly effectsPerRegion: number };
+ 
++export interface FirmwareEffect {
++  name: string;
++  value: number;
++  flags: number;
++}
++
+ export class KeychronRgbApi {
+   private cachedLedCount?: number;
+   private cachedMixedInfo?: MixedInfo;
+@@ -165,6 +171,22 @@ export class KeychronRgbApi {
+     return report;
+   }
+ 
++  async firmwareEffects(): Promise<FirmwareEffect[]> {
++    const effects: FirmwareEffect[] = [];
++    let count = 1;
++    for (let index = 0; index < count; index++) {
++      const r = await this.transport.request([KC.KEYCHRON_RGB, 0xe0, index]);
++      if (r[0] !== KC.KEYCHRON_RGB || r[1] !== 0xe0 || r[2] !== 0x4b || r[3] !== 1 || r[4] !== index) return [];
++      if (r[5] > 32 || (index && r[5] !== count)) return [];
++      count = r[5];
++      if (!count) break;
++      const end = r.indexOf(0, 8);
++      if (end <= 8 || r[6] <= MIXED_MODE || effects.some((e) => e.value === r[6])) return [];
++      effects.push({ name: new TextDecoder().decode(r.subarray(8, end)), value: r[6], flags: r[7] });
++    }
++    return effects;
++  }
++
+   async version(): Promise<number> {
+     const reply = await this.request(RGB.VERSION);
+     return reply[3] | (reply[4] << 8);
+diff --git a/src/lib/state/keyboard.svelte.ts b/src/lib/state/keyboard.svelte.ts
+index 1a69b73..773dffe 100644
+--- a/src/lib/state/keyboard.svelte.ts
++++ b/src/lib/state/keyboard.svelte.ts
+@@ -156,7 +156,8 @@ class KeyboardState {
+ 
+   private async open(device: HidDeviceInfo, quiet: boolean): Promise<boolean> {
+     const definition = device.protocol === 'via' ? findDefinition(device.vendorId, device.productId, definitions.imported) : undefined;
+-    if (device.protocol === 'via' && !definition) {
++    const link = device.protocol === 'via' && device.vendorId === 0x3434 && device.productId === 0xd030;
++    if (device.protocol === 'via' && !definition && !link) {
+       // Startup/hotplug stays quiet for devices that merely share the raw HID usage (e.g. mice).
+       if (!quiet) this.needsDefinition = device;
+       return false;
+@@ -165,7 +166,35 @@ class KeyboardState {
+     this.needsDefinition = null;
+     try {
+       this.status = 'connecting';
+-      if (definition) {
++      if (link) {
++        const transport = await backend.open(device);
++        let target: KeyboardDefinition | undefined;
++        try {
++          const slots = await transport.request([0xb2]);
++          // Each slot contains VID, PID (little endian) and connected state.
++          if (slots[0] === 0xb2 && slots[1] <= 5) {
++            for (let i = 0; i < slots[1]; i++) {
++              const off = 2 + i * 5;
++              if (
++                slots[off + 4] === 1 &&
++                slots[off] === 0x34 &&
++                slots[off + 1] === 0x34 &&
++                slots[off + 2] === 0x20 &&
++                slots[off + 3] === 0x0e
++              ) {
++                target = findDefinition(0x3434, 0x0e20, definitions.imported);
++                break;
++              }
++            }
++          }
++          if (!target) throw new Error('Wake the K2 HE ANSI and select 2.4 GHz');
++        } catch (error) {
++          await transport.close();
++          throw error;
++        }
++        this.device = device;
++        await this.attach(transport, target);
++      } else if (definition) {
+         const transport = await backend.open(device);
+         this.device = device;
+         await this.attach(transport, definition);

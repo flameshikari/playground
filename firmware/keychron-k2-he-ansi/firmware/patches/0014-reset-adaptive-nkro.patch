@@ -1,0 +1,20 @@
+diff --git a/tmk_core/protocol/report.c b/tmk_core/protocol/report.c
+--- a/tmk_core/protocol/report.c
++++ b/tmk_core/protocol/report.c
+@@ -226,10 +226,12 @@
+     // not clear mods
+ #ifdef NKRO_ENABLE
+ #    ifdef APDAPTIVE_NKRO_ENABLE
+-    if (host_can_send_nkro()) {
+-        memset(nkro_report->bits, 0, sizeof(nkro_report->bits));
+-        kb_report_changed |= KB_RPT_NKRO;
+-    }
++    // A reconnect may clear keys while the host only accepts boot reports.
++    // send_keyboard_report() defers the cleared NKRO report until it is usable.
++    memset(nkro_report->bits, 0, sizeof(nkro_report->bits));
++    nkro_bit_count = 0;
++    kb_keys_count  = 0;
++    kb_report_changed |= KB_RPT_NKRO;
+ #    else
+     if (host_can_send_nkro() && keymap_config.nkro) {
+         memset(nkro_report->bits, 0, sizeof(nkro_report->bits));

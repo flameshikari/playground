@@ -1,0 +1,77 @@
+diff --git a/keyboards/keychron/common/wireless/lkbt51.c b/keyboards/keychron/common/wireless/lkbt51.c
+index 18293df..cb17f7b 100644
+--- a/keyboards/keychron/common/wireless/lkbt51.c
++++ b/keyboards/keychron/common/wireless/lkbt51.c
+@@ -875,13 +875,13 @@ static void lkbt51_event_handler(uint8_t evt_type, uint8_t* data, uint8_t len, u
+             lkbt51_dfu_tx(LKBT51_EVT_OTA_RSP, data, len, sn);
+ #endif
+             break;
+-        case LKBT51_CMD_RAW_HID_RX: {
+-            kc_printf("LKBT51_CMD_RAW_HID_RX\n");
+-            static uint8_t raw_hid_data[64];
+-            memcpy(raw_hid_data, data, len);
+-            event.evt_type            = EVT_RAW_HID;
+-            event.params.raw_hid_data = raw_hid_data;
+-        } break;
++#if defined(RAW_ENABLE) && defined(WIRELESS_RAW_ENABLE)
++        case LKBT51_CMD_RAW_HID_RX:
++            if (len != sizeof(event.params.raw_hid_data)) return;
++            memcpy(event.params.raw_hid_data, data, len);
++            event.evt_type = EVT_RAW_HID;
++            break;
++#endif
+ 
+         default:
+             kc_printf("Unknown event!!!\n");
+diff --git a/keyboards/keychron/common/wireless/wireless.c b/keyboards/keychron/common/wireless/wireless.c
+index f5483be..5dae885 100644
+--- a/keyboards/keychron/common/wireless/wireless.c
++++ b/keyboards/keychron/common/wireless/wireless.c
+@@ -607,14 +607,12 @@ void wireless_event_task(void) {
+             case EVT_CONECTION_INTERVAL:
+                 report_buffer_set_inverval(event.params.interval);
+                 break;
+-#if defined(RAW_ENABLE) && defined(WILRESS_RAW_ENABLE)
++#if defined(RAW_ENABLE) && defined(WIRELESS_RAW_ENABLE)
+             case EVT_RAW_HID:
+-#    ifdef VIA_ENABLE
+-                via_raw_hid_receive(RAW_HID_SRC_WIRELESS, event.params.raw_hid_data, 32);
+-#    else
+-                kc_raw_hid_rx(RAW_HID_SRC_WIRELESS, event.params.raw_hid_data, 32);
+-#    endif
+-                lpm_timer_reset();
++                if (get_transport() == TRANSPORT_P2P4) {
++                    raw_hid_receive(RAW_HID_SRC_WIRELESS, event.params.raw_hid_data, sizeof(event.params.raw_hid_data));
++                    lpm_timer_reset();
++                }
+                 break;
+ #endif
+             default:
+diff --git a/keyboards/keychron/common/wireless/wireless_event_type.h b/keyboards/keychron/common/wireless/wireless_event_type.h
+index 8571739..161bc7b 100644
+--- a/keyboards/keychron/common/wireless/wireless_event_type.h
++++ b/keyboards/keychron/common/wireless/wireless_event_type.h
+@@ -41,7 +41,9 @@ typedef struct {
+         uint8_t led;       /* Parameters to EVT_HID_INDICATOR event */
+         uint8_t protocol;  /* Parameters to EVT_HID_SET_PROTOCOL event */
+         uint8_t interval;  /* Parameters to EVT_CONECTION_INTERVAL event */
+-        uint8_t *raw_hid_data;
++#ifdef WIRELESS_RAW_ENABLE
++        uint8_t raw_hid_data[32];
++#endif
+     } params;
+     uint8_t data;
+ } wireless_event_t;
+diff --git a/keyboards/keychron/k2_he/ansi/keyboard.json b/keyboards/keychron/k2_he/ansi/keyboard.json
+index 92b24d9..7e0f13c 100644
+--- a/keyboards/keychron/k2_he/ansi/keyboard.json
++++ b/keyboards/keychron/k2_he/ansi/keyboard.json
+@@ -1,7 +1,7 @@
+ {
+     "usb": {
+         "pid": "0x0E20",
+-        "device_version": "1.2.1"
++        "device_version": "1.3.0"
+     },
+     "layouts": {
+         "LAYOUT_ansi_84": {

@@ -1,0 +1,193 @@
+/*
+ * Custom changes:
+ * Wipe stubbed types: overrideAttributes, removeHomeSections
+ * Resolve section field numbers at runtime (from sheerboy/Femify)
+ * */
+package app.revanced.extension.spotify.misc;
+
+import static java.lang.Boolean.FALSE;
+import static java.lang.Boolean.TRUE;
+
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+import app.revanced.extension.shared.Logger;
+import de.robv.android.xposed.XposedHelpers;
+
+@SuppressWarnings("unused")
+public final class UnlockPremiumPatch {
+
+    /**
+     * @param key           Account attribute key.
+     * @param overrideValue Override value.
+     * @param isExpected    If this attribute is expected to be present in all situations.
+     *                      If false, then no error is raised if the attribute is missing.
+     */
+    private record OverrideAttribute(String key, Object overrideValue, boolean isExpected) {
+        OverrideAttribute(String key, Object overrideValue) {
+            this(key, overrideValue, true);
+        }
+
+        private OverrideAttribute(String key, Object overrideValue, boolean isExpected) {
+            this.key = Objects.requireNonNull(key);
+            this.overrideValue = Objects.requireNonNull(overrideValue);
+            this.isExpected = isExpected;
+        }
+    }
+
+    private static final List<OverrideAttribute> PREMIUM_OVERRIDES = List.of(
+            // Disable advertisements
+            new OverrideAttribute("ads", FALSE),
+            // Works along on-demand, allows playing any song without restriction.
+            new OverrideAttribute("player-license", "premium"),
+            // Secondary license flag
+            new OverrideAttribute("player-license-v2", "premium"),
+            // Disables shuffle being initially enabled when first playing a playlist.
+            new OverrideAttribute("shuffle", FALSE),
+            // Allows playing any song on-demand, without a shuffled order.
+            new OverrideAttribute("on-demand", TRUE),
+            // Make sure playing songs is not disabled remotely and playlists show up.
+            new OverrideAttribute("streaming", TRUE),
+            // Allows adding songs to queue and removes the smart shuffle mode restriction,
+            // allowing to pick any of the other modes. Flag is not present in legacy app target.
+            new OverrideAttribute("pick-and-shuffle", FALSE),
+            // Disables shuffle-mode streaming-rule, which forces songs to be played shuffled
+            // and breaks the player when other patches are applied.
+            new OverrideAttribute("streaming-rules", ""),
+            // Enables premium UI in settings and removes the premium button in the nav-bar.
+            new OverrideAttribute("nft-disabled", "1"),
+            // Product type flag
+            new OverrideAttribute("type", "premium"),
+            // Enable Spotify Car Thing hardware device.
+            // Device is discontinued and no longer works with the latest releases,
+            // but it might still work with older app targets.
+            new OverrideAttribute("can_use_superbird", TRUE, false),
+            // Removes the premium button in the nav-bar for tablet users.
+            new OverrideAttribute("tablet-free", FALSE, false)
+    );
+
+    /**
+     * Injection point. Override account attributes.
+     */
+    public static void overrideAttributes(Map<String, ?> attributes) {
+        try {
+            for (OverrideAttribute override : PREMIUM_OVERRIDES) {
+                var attribute = attributes.get(override.key);
+
+                if (attribute == null) {
+                    if (override.isExpected) {
+                        Logger.printException(() -> "Attribute " + override.key + " expected but not found");
+                    }
+                    continue;
+                }
+
+                Object overrideValue = override.overrideValue;
+                Object originalValue;
+                originalValue = XposedHelpers.getObjectField(attribute, "value_");
+
+                if (overrideValue.equals(originalValue)) {
+                    continue;
+                }
+
+                Logger.printInfo(() -> "Overriding account attribute " + override.key +
+                        " from " + originalValue + " to " + overrideValue);
+
+                XposedHelpers.setObjectField(attribute, "value_", overrideValue);
+            }
+        } catch (Exception ex) {
+            Logger.printException(() -> "overrideAttributes failure", ex);
+        }
+    }
+
+    /**
+     * Injection point. Remove station data from Google Assistant URI.
+     */
+    public static String removeStationString(String spotifyUriOrUrl) {
+        try {
+            Logger.printInfo(() -> "Removing station string from " + spotifyUriOrUrl);
+            return spotifyUriOrUrl.replace("spotify:station:", "spotify:");
+        } catch (Exception ex) {
+            Logger.printException(() -> "removeStationString failure", ex);
+            return spotifyUriOrUrl;
+        }
+    }
+
+    private interface FeatureTypeIdProvider<T> {
+        int getFeatureTypeId(T section);
+    }
+
+    private static <T> void removeSections(
+            List<T> sections,
+            FeatureTypeIdProvider<T> featureTypeExtractor,
+            List<Integer> idsToRemove
+    ) {
+        try {
+            Iterator<T> iterator = sections.iterator();
+
+            while (iterator.hasNext()) {
+                T section = iterator.next();
+                int featureTypeId = featureTypeExtractor.getFeatureTypeId(section);
+                if (idsToRemove.contains(featureTypeId)) {
+                    Logger.printInfo(() -> "Removing section with feature type id " + featureTypeId);
+                    iterator.remove();
+                }
+            }
+        } catch (Exception ex) {
+            Logger.printException(() -> "removeSections failure", ex);
+        }
+    }
+
+    /**
+     * Resolve a protobuf FIELD_NUMBER constant from the real section class at runtime.
+     * Hardcoded numbers are not stable across app versions.
+     */
+    private static int getFieldNumber(Class<?> sectionClass, String fieldName) {
+        try {
+            return XposedHelpers.getStaticIntField(sectionClass, fieldName);
+        } catch (Throwable t) {
+            Logger.printException(() -> "Field number " + fieldName + " not found", t);
+            return -1;
+        }
+    }
+
+    /**
+     * Injection point. Remove ads sections from home.
+     * Depends on patching abstract protobuf list ensureIsMutable method.
+     */
+    public static void removeHomeSections(List<?> sections) {
+        Logger.printInfo(() -> "Removing ads section from home");
+        if (sections.isEmpty()) return;
+        Class<?> sectionClass = sections.get(0).getClass();
+        List<Integer> idsToRemove = List.of(
+                getFieldNumber(sectionClass, "PROMOTION_V1_FIELD_NUMBER"),
+                getFieldNumber(sectionClass, "PROMOTION_V3_FIELD_NUMBER"),
+                getFieldNumber(sectionClass, "VIDEO_BRAND_AD_FIELD_NUMBER"),
+                getFieldNumber(sectionClass, "IMAGE_BRAND_AD_FIELD_NUMBER")
+        );
+        removeSections(
+                sections,
+                section -> XposedHelpers.getIntField(section, "featureTypeCase_"),
+                idsToRemove
+        );
+    }
+
+    /**
+     * Injection point. Remove ads sections from browse.
+     * Depends on patching abstract protobuf list ensureIsMutable method.
+     */
+    public static void removeBrowseSections(List<?> sections) {
+        Logger.printInfo(() -> "Removing ads section from browse");
+        if (sections.isEmpty()) return;
+        Class<?> sectionClass = sections.get(0).getClass();
+        List<Integer> idsToRemove = List.of(
+                getFieldNumber(sectionClass, "BRAND_ADS_FIELD_NUMBER")
+        );
+        removeSections(
+                sections,
+                section -> XposedHelpers.getIntField(section, "sectionTypeCase_"),
+                idsToRemove
+        );
+    }
+}

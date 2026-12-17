@@ -1,0 +1,230 @@
+diff --git a/keyboards/keychron/common/wireless/lkbt51.c b/keyboards/keychron/common/wireless/lkbt51.c
+index a90309f..c6e4208 100644
+--- a/keyboards/keychron/common/wireless/lkbt51.c
++++ b/keyboards/keychron/common/wireless/lkbt51.c
+@@ -887,6 +887,8 @@ static void ack_handler(uint8_t* data, uint8_t len) {
+     }
+ 
+     uint8_t status = data[2];
++    // Count rejections even if a late success already ended the transfer.
++    if (status == ACK_FIFO_FULL_ERROR) ++link_stats.fifo_full;
+     if (!report_buffer_ack(type, status == ACK_SUCCESS || status == ACK_FIFO_HALF_WARNING)) return;
+     switch (status) {
+         case ACK_SUCCESS:
+@@ -896,7 +898,6 @@ static void ack_handler(uint8_t* data, uint8_t len) {
+             report_buffer_set_inverval(connection_interval + 5);
+             break;
+         case ACK_FIFO_FULL_ERROR:
+-            ++link_stats.fifo_full;
+             report_buffer_set_inverval(connection_interval + 10);
+             break;
+     }
+diff --git a/keyboards/keychron/common/wireless/report_buffer.c b/keyboards/keychron/common/wireless/report_buffer.c
+index f6a8cf0..8823416 100644
+--- a/keyboards/keychron/common/wireless/report_buffer.c
++++ b/keyboards/keychron/common/wireless/report_buffer.c
+@@ -50,8 +50,11 @@ uint8_t report_interval = DEFAULT_BLE_REPORT_INVERVAL_MS;
+ #endif
+ 
+ link_stats_t link_stats;
++link_events_t link_events;
++enum { QUEUE_STALL_MS = 50, RELEASE_CHECK_MS = 50 };
+ static uint32_t report_timer_buffer;
+ static report_buffer_t report_buffer_queue[REPORT_BUFFER_QUEUE_SIZE];
++static uint32_t queued_at[REPORT_BUFFER_QUEUE_SIZE], active_since;
+ static uint16_t head, tail;
+ 
+ // One active transfer. Keep the final attempt outstanding until its ACK window
+@@ -59,6 +62,7 @@ static uint16_t head, tail;
+ static report_buffer_t active;
+ static uint8_t attempts_left;
+ static bool resyncing;
++static bool guard_release[REPORT_TYPE_COUNT];
+ // Probe quickly for a short stall, then back off for a longer interruption.
+ // Bound the total time so a missing ACK cannot keep the keyboard awake.
+ enum { RESYNC_ATTEMPTS = 20, FAST_ATTEMPTS = 10 };
+@@ -66,12 +70,32 @@ typedef struct {
+     report_buffer_t report;
+     uint32_t sent_at;
+     uint8_t remaining;
++    bool release_check;
+ } resync_t;
+ static resync_t pending[REPORT_TYPE_COUNT];
+ 
++link_events_t report_buffer_events(void) {
++    link_events_t events = link_events;
++    uint32_t now = timer_read32();
++    events.uptime_ms = now;
++    events.disconnect_ms = link_stats.disconnects ? now - events.disconnect_ms : UINT32_MAX;
++    events.slow_scan_ms = link_stats.slow_scans ? now - events.slow_scan_ms : UINT32_MAX;
++    events.retry_ms = link_stats.retries ? now - events.retry_ms : UINT32_MAX;
++    events.stall_ms = events.max_queue_ms >= QUEUE_STALL_MS ? now - events.stall_ms : UINT32_MAX;
++    return events;
++}
++
++static void record_queue_time(void) {
++    uint32_t elapsed = timer_elapsed32(active_since);
++    if (elapsed > link_events.max_queue_ms) link_events.max_queue_ms = elapsed > UINT16_MAX ? UINT16_MAX : elapsed;
++    if (elapsed >= QUEUE_STALL_MS) link_events.stall_ms = timer_read32();
++}
++
+ void report_buffer_init(void) {
+     head = tail = 0;
+     attempts_left = 0;
++    resyncing = false;
++    memset(guard_release, 0, sizeof(guard_release));
+     memset(pending, 0, sizeof(pending));
+     report_timer_buffer = timer_read32();
+ }
+@@ -92,6 +116,7 @@ static void compact_queue(uint8_t incoming) {
+         uint8_t type = report_buffer_queue[i].type;
+         if (type != incoming && last[type] == i) {
+             report_buffer_queue[dst] = report_buffer_queue[i];
++            queued_at[dst] = queued_at[i];
+             dst = next_slot(dst);
+         }
+     }
+@@ -106,6 +131,8 @@ bool report_buffer_enqueue(report_buffer_t *report) {
+     if (next_slot(head) == tail) compact_queue(type);
+ 
+     report_buffer_queue[head] = *report;
++    queued_at[head] = timer_read32();
++    ++link_events.reports;
+     head = next_slot(head);
+     uint16_t depth = (head + REPORT_BUFFER_QUEUE_SIZE - tail) % REPORT_BUFFER_QUEUE_SIZE;
+     if (depth > link_stats.peak_depth) link_stats.peak_depth = depth;
+@@ -143,6 +170,27 @@ uint8_t report_buffer_get_retry(void) {
+     return 0;
+ }
+ 
++static bool all_released(void) {
++    static const report_buffer_t empty = {0};
++    switch (active.type) {
++        case REPORT_TYPE_KB:
++            return !active.keyboard.mods && !memcmp(active.keyboard.keys, empty.keyboard.keys, sizeof(active.keyboard.keys));
++#if defined(NKRO_ENABLE) && defined(WIRELESS_NKRO_ENABLE)
++        case REPORT_TYPE_NKRO:
++            return !active.nkro.mods && !memcmp(active.nkro.bits, empty.nkro.bits, sizeof(active.nkro.bits));
++#endif
++        default:
++            return false;
++    }
++}
++
++static bool newer_state_queued(void) {
++    for (uint16_t i = tail; i != head; i = next_slot(i)) {
++        if (report_buffer_queue[i].type == active.type) return true;
++    }
++    return false;
++}
++
+ bool report_buffer_ack(uint8_t type, bool accepted) {
+     if (!attempts_left || active.type != type) {
+         link_count(&link_stats.ignored_acks);
+@@ -150,31 +198,46 @@ bool report_buffer_ack(uint8_t type, bool accepted) {
+     }
+     if (accepted) {
+         attempts_left = 0;
+-        if (resyncing) pending[type].remaining = 0;
++        if (resyncing) {
++            pending[type].remaining = 0;
++        } else {
++            record_queue_time();
++            // A late ACK from a retried press can look like the ACK for its
++            // release. Confirm only an idle, fully released state, once.
++            if (guard_release[type] && all_released() && !newer_state_queued()) {
++                pending[type] = (resync_t){.report = active, .sent_at = timer_read32(), .remaining = 1, .release_check = true};
++            }
++        }
+     }
+     return true;
+ }
+ 
+ static void schedule_resync(void) {
+     link_count(&link_stats.exhausted);
++    record_queue_time();
+     if (get_transport() != TRANSPORT_P2P4) return;
+     // Never replay a media action late. A zero report releases the control.
+     if (active.type == REPORT_TYPE_CONSUMER && active.consumer) return;
+-    for (uint16_t i = tail; i != head; i = next_slot(i)) {
+-        if (report_buffer_queue[i].type == active.type) return;
+-    }
+-    pending[active.type] = (resync_t){active, report_timer_buffer, RESYNC_ATTEMPTS};
++    if (newer_state_queued()) return;
++    pending[active.type] = (resync_t){.report = active, .sent_at = report_timer_buffer, .remaining = RESYNC_ATTEMPTS};
+ }
+ 
+ static bool start_resync(void) {
+     for (uint8_t i = 1; i < REPORT_TYPE_COUNT; ++i) {
+         resync_t *slot = &pending[i];
++        if (!slot->remaining) continue;
+         uint16_t delay = slot->remaining > RESYNC_ATTEMPTS - FAST_ATTEMPTS ? 50 : 500;
+-        if (!slot->remaining || timer_elapsed32(slot->sent_at) < delay) continue;
++        if (slot->release_check) delay = RELEASE_CHECK_MS;
++        if (timer_elapsed32(slot->sent_at) < delay) continue;
+         --slot->remaining;
+         slot->sent_at = timer_read32();
+         active = slot->report;
+-        link_count(&link_stats.resyncs);
++        if (slot->release_check) {
++            guard_release[i] = false;
++            link_count(&link_events.guarded_releases);
++        } else {
++            link_count(&link_stats.resyncs);
++        }
+         return true;
+     }
+     return false;
+@@ -207,13 +270,19 @@ void report_buffer_task(void) {
+         if (timer_elapsed32(report_timer_buffer) <= REPORT_BUFFER_RETRY_INTERVAL) return;
+         if (--attempts_left) {
+             ++link_stats.retries;
++            link_events.retry_ms = timer_read32();
++            if (get_transport() == TRANSPORT_P2P4 && (active.type == REPORT_TYPE_KB || active.type == REPORT_TYPE_NKRO) && !all_released()) {
++                guard_release[active.type] = true;
++            }
+             send_active();
+             return;
+         }
+         if (!resyncing) schedule_resync();
+     }
+ 
+-    if (report_buffer_dequeue(&active)) {
++    if (!report_buffer_is_empty()) {
++        active_since = queued_at[tail];
++        report_buffer_dequeue(&active);
+         resyncing = false;
+         attempts_left = RETPORT_RETRY_COUNT + 1;
+     } else if (start_resync()) {
+diff --git a/keyboards/keychron/common/wireless/report_buffer.h b/keyboards/keychron/common/wireless/report_buffer.h
+index 858caa4..21c913d 100644
+--- a/keyboards/keychron/common/wireless/report_buffer.h
++++ b/keyboards/keychron/common/wireless/report_buffer.h
+@@ -70,6 +70,15 @@ typedef struct {
+ 
+ extern link_stats_t link_stats;
+ 
++// In RAM the event times are timestamps. Raw HID returns their ages in ms.
++typedef struct {
++    uint32_t uptime_ms, disconnect_ms, slow_scan_ms, retry_ms, stall_ms, reports;
++    uint16_t max_queue_ms, guarded_releases;
++} link_events_t;
++
++extern link_events_t link_events;
++link_events_t report_buffer_events(void);
++
+ static inline void link_count(uint16_t *value) {
+     if (*value < UINT16_MAX) ++*value;
+ }
+diff --git a/keyboards/keychron/common/wireless/wireless.c b/keyboards/keychron/common/wireless/wireless.c
+index a161b73..7da6ca3 100644
+--- a/keyboards/keychron/common/wireless/wireless.c
++++ b/keyboards/keychron/common/wireless/wireless.c
+@@ -335,6 +335,7 @@ static void wireless_enter_disconnected(uint8_t host_idx, uint8_t reason) {
+ 
+     if (previous_state == WT_CONNECTED) {
+         link_count(&link_stats.disconnects);
++        link_events.disconnect_ms = timer_read32();
+         lpm_timer_reset();
+         indicator_set(WT_SUSPEND, host_idx);
+     } else {

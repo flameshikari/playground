@@ -1,0 +1,371 @@
+diff --git a/firmware-bluetooth/hid_dev.overlay b/firmware-bluetooth/hid_dev.overlay
+index 561fbe7..2943bee 100644
+--- a/firmware-bluetooth/hid_dev.overlay
++++ b/firmware-bluetooth/hid_dev.overlay
+@@ -14,4 +14,9 @@
+ 		in-report-size = <64>;
+ 		in-polling-period-us = <1000>;
+ 	};
++    hid_dev_2: hid_dev_2 {
++        compatible = "zephyr,hid-device";
++        in-report-size = <64>;
++        in-polling-period-us = <1000>;
++    };
+ };
+diff --git a/firmware-bluetooth/prj.conf b/firmware-bluetooth/prj.conf
+index 750a149..da478ea 100644
+--- a/firmware-bluetooth/prj.conf
++++ b/firmware-bluetooth/prj.conf
+@@ -37,7 +37,7 @@ CONFIG_BT_ATT_TX_COUNT=40
+ CONFIG_BT_GATT_CLIENT=y
+ # Without this the ATT MTU stays at 23 and devices can't send reports longer
+ # than 20 bytes (the Steam Controller doesn't send anything then).
+-CONFIG_BT_GATT_AUTO_UPDATE_MTU=y
++CONFIG_BT_GATT_AUTO_UPDATE_MTU=n
+ CONFIG_BT_GATT_DM=y
+ CONFIG_BT_HOGP=y
+ CONFIG_BT_SCAN=y
+diff --git a/firmware-bluetooth/src/main.cc b/firmware-bluetooth/src/main.cc
+index 1a23550..bdd1a7e 100644
+--- a/firmware-bluetooth/src/main.cc
++++ b/firmware-bluetooth/src/main.cc
+@@ -23,6 +23,28 @@
+ #include <zephyr/usb/usbd.h>
+ 
+ #include "config.h"
++#include "crc.h"
++
++// Last connection only. Diagnostic stats never include report contents.
++static atomic_t stage, failure, product, subscriptions, map_bytes, notifications;
++static atomic_t hogp_line;
++static atomic_t attrs[100];
++static uint8_t hid_map_snapshot[528];
++static uint16_t report_counts[256];
++static void snapshot_attrs(struct bt_gatt_dm* dm) {
++    const bt_gatt_dm_attr* a = NULL;
++    for (auto& v : attrs) atomic_clear(&v);
++    int i = 0;
++    while ((a = bt_gatt_dm_attr_next(dm, a)) && i < 100) {
++        uint16_t uuid = a->uuid->type == BT_UUID_TYPE_16 ? BT_UUID_16(a->uuid)->val : 0xffff;
++        atomic_set(&attrs[i++], (uint32_t(a->handle) << 16) | uuid);
++    }
++}
++extern "C" void record_hogp_error(int line) { atomic_cas(&hogp_line, 0, line); }
++static void diag_error(int line, int code) {
++    atomic_set(&failure, (line << 16) | (code & 0xffff));
++}
++
+ #include "descriptor_parser.h"
+ #include "globals.h"
+ #include "our_descriptor.h"
+@@ -31,7 +53,7 @@
+ 
+ LOG_MODULE_REGISTER(remapper, LOG_LEVEL_DBG);
+ 
+-#define CHK(X) ({ int err = X; if (err != 0) { LOG_ERR("%s returned %d (%s:%d)", #X, err, __FILE__, __LINE__); } err == 0; })
++#define CHK(X) ({ int err = X; if (err != 0) { diag_error(__LINE__, err); LOG_ERR("%s returned %d (%s:%d)", #X, err, __FILE__, __LINE__); } err == 0; })
+ 
+ static const int SCAN_DELAY_MS = 1000;
+ static const int CLEAR_BONDS_BUTTON_PRESS_MS = 3000;
+@@ -445,6 +467,7 @@ static void patch_report_types_next() {
+     // handles to a dead connection.
+     struct bt_conn_info info;
+     if (CHK(bt_conn_get_info(conn, &info)) && (info.state == BT_CONN_STATE_CONNECTED)) {
++        atomic_set(&stage, 5);
+         CHK(bt_hogp_handles_assign(patch_dm, patch_hogp));  // XXX disconnect if this fails?
+     }
+     CHK(bt_gatt_dm_data_release(patch_dm));
+@@ -453,6 +476,8 @@ static void patch_report_types_next() {
+ }
+ 
+ static void discovery_completed_cb(struct bt_gatt_dm* dm, void* context) {
++    atomic_set(&stage, 4);
++    snapshot_attrs(dm);
+     LOG_INF("");
+     patch_broken_uuids(dm);
+     patch_dm = dm;
+@@ -462,11 +487,13 @@ static void discovery_completed_cb(struct bt_gatt_dm* dm, void* context) {
+ }
+ 
+ static void discovery_service_not_found_cb(struct bt_conn* conn, void* context) {
++    diag_error(__LINE__, -2);
+     LOG_WRN("");
+     k_work_reschedule(&scan_start_work, K_MSEC(SCAN_DELAY_MS));
+ }
+ 
+ static void discovery_error_found_cb(struct bt_conn* conn, int err, void* context) {
++    diag_error(__LINE__, err);
+     LOG_ERR("err=%d", err);
+     k_work_reschedule(&scan_start_work, K_MSEC(SCAN_DELAY_MS));
+ }
+@@ -478,6 +505,7 @@ static const struct bt_gatt_dm_cb discovery_cb = {
+ };
+ 
+ static void gatt_discover_hids(struct bt_conn* conn) {
++    atomic_set(&stage, 3);
+     uint8_t conn_idx = bt_conn_index(conn);
+     if (!CHK(bt_gatt_dm_start(conn, (struct bt_uuid*) &BT_UUID_HIDS_, &discovery_cb, &hogps[conn_idx]))) {
+         discovery_started[conn_idx] = false;
+@@ -505,6 +533,7 @@ static uint8_t on_pnp_id_read(struct bt_conn* conn, uint8_t err, struct bt_gatt_
+         // pnp_id[0] is the vendor ID source (1 = Bluetooth SIG, 2 = USB-IF).
+         device_vid[conn_idx] = sys_get_le16(&pnp_id[1]);
+         device_pid[conn_idx] = sys_get_le16(&pnp_id[3]);
++        atomic_set(&product, (uint32_t(device_vid[conn_idx]) << 16) | device_pid[conn_idx]);
+         LOG_INF("vid=0x%04x, pid=0x%04x (source %u)", device_vid[conn_idx], device_pid[conn_idx], pnp_id[0]);
+     } else {
+         LOG_WRN("unexpected PnP ID length: %u", length);
+@@ -583,6 +612,7 @@ static void button_cb(const struct device* dev, struct gpio_callback* cb, uint32
+ }
+ 
+ static void connected(struct bt_conn* conn, uint8_t conn_err) {
++    atomic_clear(&hogp_line); atomic_set(&stage, 1); atomic_clear(&failure); atomic_clear(&product); atomic_clear(&subscriptions); atomic_clear(&map_bytes); atomic_clear(&notifications); if (conn_err) diag_error(__LINE__, conn_err);
+     char addr[BT_ADDR_LE_STR_LEN];
+ 
+     scanning = false;
+@@ -604,6 +634,7 @@ static void connected(struct bt_conn* conn, uint8_t conn_err) {
+ }
+ 
+ static void disconnected(struct bt_conn* conn, uint8_t reason) {
++    atomic_set(&stage, 10); if (!atomic_get(&failure)) diag_error(__LINE__, reason);
+     char addr[BT_ADDR_LE_STR_LEN];
+ 
+     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
+@@ -627,6 +658,7 @@ static void disconnected(struct bt_conn* conn, uint8_t reason) {
+ }
+ 
+ static void security_changed(struct bt_conn* conn, bt_security_t level, enum bt_security_err err) {
++    atomic_set(&stage, 2); if (err) diag_error(__LINE__, err);
+     char addr[BT_ADDR_LE_STR_LEN];
+ 
+     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
+@@ -689,6 +721,7 @@ static int8_t hogp_index(struct bt_hogp* hogp) {
+ }
+ 
+ static uint8_t hogp_notify_cb(struct bt_hogp* hogp, struct bt_hogp_rep_info* rep, uint8_t err, const uint8_t* data) {
++    if (data && !err) atomic_inc(&notifications); else diag_error(__LINE__, err);
+     k_work_reschedule(&activity_led_off_work, K_MSEC(50));  // XXX what if work_fn is currently running? it might turn the led off after we turn it on
+     gpio_pin_set_dt(&led0, true);
+ 
+@@ -720,6 +753,13 @@ static uint8_t hogp_notify_cb(struct bt_hogp* hogp, struct bt_hogp_rep_info* rep
+ static struct descriptor_type their_descriptor;
+ 
+ static void hogp_map_read_cb(struct bt_hogp* hogp, uint8_t err, const uint8_t* data, size_t size, size_t offset) {
++    atomic_set(&stage, 8);
++    if (err) diag_error(__LINE__, err);
++    if (offset > sizeof(their_descriptor.data) || size > sizeof(their_descriptor.data) - offset) {
++        diag_error(__LINE__, -EOVERFLOW);
++        return;
++    }
++    atomic_set(&map_bytes, offset + size);
+     if (data == NULL) {
+         their_descriptor.size = offset;
+         their_descriptor.conn_idx = hogp_index(hogp);
+@@ -731,7 +771,7 @@ static void hogp_map_read_cb(struct bt_hogp* hogp, uint8_t err, const uint8_t* d
+ 
+     memcpy(their_descriptor.data + offset, data, size);
+ 
+-    bt_hogp_map_read(hogp, hogp_map_read_cb, offset + size, K_NO_WAIT);
++    CHK(bt_hogp_map_read(hogp, hogp_map_read_cb, offset + size, K_NO_WAIT));
+ }
+ 
+ struct find_bond_t {
+@@ -768,22 +808,25 @@ static void hogp_ready_work_fn(struct k_work* work) {
+         while (NULL != (rep = bt_hogp_rep_next(item.hogp, rep))) {
+             if (bt_hogp_rep_type(rep) == BT_HIDS_REPORT_TYPE_INPUT) {
+                 LOG_DBG("subscribing to report ID: %u", bt_hogp_rep_id(rep));
+-                CHK(bt_hogp_rep_subscribe(item.hogp, rep, hogp_notify_cb));
++                if (CHK(bt_hogp_rep_subscribe(item.hogp, rep, hogp_notify_cb))) atomic_inc(&subscriptions);
+             }
+         }
+ 
++        atomic_set(&stage, 7);
+         CHK(bt_hogp_map_read(item.hogp, hogp_map_read_cb, 0, K_NO_WAIT));
+     }
+ }
+ static K_WORK_DEFINE(hogp_ready_work, hogp_ready_work_fn);
+ 
+ static void hogp_ready_cb(struct bt_hogp* hogp) {
++    atomic_set(&stage, 6);
+     struct hogp_ready_type q_item = { .hogp = hogp };
+     CHK(k_msgq_put(&hogp_ready_q, &q_item, K_NO_WAIT));
+     k_work_submit(&hogp_ready_work);
+ }
+ 
+ static void hogp_prep_error_cb(struct bt_hogp* hogp, int err) {
++    diag_error(__LINE__, err);
+     LOG_ERR("err=%d", err);
+ }
+ 
+@@ -898,6 +941,52 @@ static void input_report_done_cb1(const struct device* dev, const uint8_t* const
+ 
+ static void sof_cb0(const struct device* dev);
+ 
++#include "cube_ptp.h"
++static const device* ptp_dev = DEVICE_DT_GET(DT_NODELABEL(hid_dev_2));
++static atomic_t ptp_mode = ATOMIC_INIT(0), ptp_switches = ATOMIC_INIT(3);
++static atomic_t ptp_gets, ptp_sets, ptp_done, ptp_errors;
++static CubeTouch touch;
++static int cube_idx = -1;
++static uint32_t touch_stats[2];
++static K_SEM_DEFINE(ptp_sem, 1, 1);
++UDC_STATIC_BUF_DEFINE(ptp_buf, 64);
++
++static int ptp_get(const device*, uint8_t, uint8_t id, uint16_t len, uint8_t* data) {
++    if (len < 2 || id < 2 || id > 5) return -EINVAL;
++    atomic_or(&ptp_gets, 1 << id);
++    unsigned n = MIN(len, id == 3 ? 257 : 2);
++    memset(data, 0, n);
++    data[0] = id;
++    if (id == 2) data[1] = 0x24;
++    if (id == 4) data[1] = atomic_get(&ptp_mode);
++    if (id == 5) data[1] = atomic_get(&ptp_switches);
++    return n;
++}
++static int ptp_set(const device*, uint8_t, uint8_t id, uint16_t len, const uint8_t* data) {
++    if (len < 2 || (id != 4 && id != 5)) return -EINVAL;
++    atomic_or(&ptp_sets, 1 << id);
++    atomic_set(id == 4 ? &ptp_mode : &ptp_switches, data[1]);
++    return 0;
++}
++static void ptp_ack(const device*, const uint8_t*) {
++    atomic_inc(&ptp_done);
++    k_sem_give(&ptp_sem);
++}
++static const hid_device_ops ptp_ops = {
++    .get_report = ptp_get, .set_report = ptp_set, .input_report_done = ptp_ack,
++};
++
++static void send_touch(const uint8_t* data, unsigned len) {
++    if (k_sem_take(&ptp_sem, K_MSEC(5))) { atomic_inc(&ptp_errors); return; }
++    touch.frame(data, len, k_uptime_get_32()*10, atomic_get(&ptp_switches), ptp_buf);
++    touch_stats[0] = len;
++    touch_stats[1] |= 1u << ptp_buf[23];
++    if (hid_device_submit_report(ptp_dev, 25, ptp_buf)) {
++        atomic_inc(&ptp_errors);
++        k_sem_give(&ptp_sem);
++    }
++}
++
+ static const struct hid_device_ops ops0 = {
+     .get_report = get_report_cb,
+     .set_report = set_report_cb,
+@@ -1030,6 +1119,7 @@ static void descriptor_init() {
+ static bool add_configuration(enum usbd_speed speed, struct usbd_config_node* config) {
+     return CHK(usbd_add_configuration(&usbd, speed, config)) &&
+            CHK(usbd_register_class(&usbd, "hid_0", speed, 1)) &&
++           CHK(usbd_register_class(&usbd, "hid_2", speed, 1)) &&
+            CHK(usbd_register_class(&usbd, "hid_1", speed, 1)) &&
+            CHK(usbd_device_set_code_triple(&usbd, speed, 0, 0, 0));
+ }
+@@ -1040,7 +1130,8 @@ static void usb_init() {
+         return;
+     }
+ 
+-    if (!CHK(hid_device_register(hid_dev0, our_descriptor->descriptor, our_descriptor->descriptor_length, &ops0)) ||
++    if (!CHK(hid_device_register(ptp_dev, ptp_descriptor, sizeof(ptp_descriptor), &ptp_ops)) ||
++        !CHK(hid_device_register(hid_dev0, our_descriptor->descriptor, our_descriptor->descriptor_length, &ops0)) ||
+         !CHK(hid_device_register(hid_dev1, config_report_descriptor, config_report_descriptor_length, &ops1))) {
+         return;
+     }
+@@ -1223,7 +1314,10 @@ int main() {
+ 
+     while (true) {
+         if (!process_pending && !k_msgq_get(&report_q, &incoming_report, K_NO_WAIT)) {
+-            handle_received_report(incoming_report.data, incoming_report.len, (uint16_t) incoming_report.interface, incoming_report.report_id);
++            report_counts[incoming_report.report_id]++;
++            if ((incoming_report.interface >> 8) == cube_idx && incoming_report.report_id == 6)
++                send_touch(incoming_report.data, incoming_report.len);
++            else handle_received_report(incoming_report.data, incoming_report.len, (uint16_t) incoming_report.interface, incoming_report.report_id);
+             process_pending = true;
+         }
+         if (atomic_test_and_clear_bit(tick_pending, 0)) {
+@@ -1246,8 +1340,40 @@ int main() {
+                 handle_set_report0(set_report_item.report_id, set_report_item.data, set_report_item.len);
+             }
+             if (set_report_item.interface == 1) {
+-                handle_set_report1(set_report_item.report_id, set_report_item.data, set_report_item.len);
+-                get_report_response_pending = true;
++                if (set_report_item.report_id == REPORT_ID_CONFIG && set_report_item.len == 32 &&
++                    !memcmp(set_report_item.data, "\x12\x7e" "BLK1", 6) &&
++                    crc32(set_report_item.data, 28) == sys_get_le32(set_report_item.data + 28)) {
++                    k_mutex_lock(&get_report_mutex, K_FOREVER);
++                    memcpy(get_report_buf, "BLK1", 4);
++                    atomic_t* fields[] = {&stage, &failure, &product, &subscriptions, &map_bytes, &notifications};
++                    for (int i = 0; i < 6; i++)
++                        sys_put_le32(atomic_get(fields[i]), get_report_buf + 4 + 4*i);
++                    sys_put_le16(atomic_get(&hogp_line), get_report_buf + 6);
++                    unsigned page = set_report_item.data[6];
++                    if (page && page <= 17) {
++                        for (unsigned i = 0; i < 6; i++) {
++                            unsigned j = (page - 1) * 6 + i;
++                            sys_put_le32(j < 100 ? atomic_get(&attrs[j]) : 0, get_report_buf + 4 + 4*i);
++                        }
++                    }
++                    if (page >= 32 && page < 54)
++                        memcpy(get_report_buf + 4, hid_map_snapshot + (page-32)*24, 24);
++                    if (page >= 64 && page < 85)
++                        memcpy(get_report_buf + 4, report_counts + (page-64)*12, 24);
++                    if (page == 90) {
++                        sys_put_le32(atomic_get(&ptp_mode) | (atomic_get(&ptp_switches)<<8), get_report_buf+4);
++                        sys_put_le32(atomic_get(&ptp_gets) | (atomic_get(&ptp_sets)<<8), get_report_buf+8);
++                        sys_put_le32(atomic_get(&ptp_done), get_report_buf+12);
++                        sys_put_le32(atomic_get(&ptp_errors), get_report_buf+16);
++                        memcpy(get_report_buf+20, touch_stats, 8);
++                    }
++                    sys_put_le32(crc32(get_report_buf, 28), get_report_buf + 28);
++                    get_report_response_ready = true;
++                    k_mutex_unlock(&get_report_mutex);
++                } else {
++                    handle_set_report1(set_report_item.report_id, set_report_item.data, set_report_item.len);
++                    get_report_response_pending = true;
++                }
+             }
+         }
+         if (get_report_response_pending) {
+@@ -1263,11 +1389,25 @@ int main() {
+ 
+         while (!k_msgq_get(&disconnected_q, &disconnected_item, K_NO_WAIT)) {
+             LOG_INF("device_disconnected_callback conn_idx=%d", disconnected_item.conn_idx);
++            if (cube_idx == disconnected_item.conn_idx) {
++                send_touch(nullptr, 0);
++                cube_idx = -1;
++            }
+             device_disconnected_callback(disconnected_item.conn_idx);
+         }
+ 
+         while (!k_msgq_get(&descriptor_q, &incoming_descriptor, K_NO_WAIT)) {
+             LOG_HEXDUMP_DBG(incoming_descriptor.data, incoming_descriptor.size, "incoming_descriptor");
++            atomic_set(&stage, 9);
++            memset(hid_map_snapshot, 0, sizeof(hid_map_snapshot));
++            memcpy(hid_map_snapshot, incoming_descriptor.data, incoming_descriptor.size);
++            memset(report_counts, 0, sizeof(report_counts));
++            if (incoming_descriptor.vid == 0x21ce && incoming_descriptor.pid == 0xb907 &&
++                incoming_descriptor.size == 409 && crc32(incoming_descriptor.data,409) == 0xd20de939) {
++                cube_idx = incoming_descriptor.conn_idx;
++                incoming_descriptor.size = 98; // keyboard and consumer controls only
++                touch = CubeTouch{};
++            }
+             parse_descriptor(incoming_descriptor.vid, incoming_descriptor.pid, incoming_descriptor.data, incoming_descriptor.size, incoming_descriptor.conn_idx << 8, 0);
+         }
+ 
+diff --git a/firmware/src/descriptor_parser.cc b/firmware/src/descriptor_parser.cc
+index 845782b..f8fb31e 100644
+--- a/firmware/src/descriptor_parser.cc
++++ b/firmware/src/descriptor_parser.cc
+@@ -130,6 +130,16 @@ void parse_descriptor(uint16_t vendor_id, uint16_t product_id, const uint8_t* re
+         report_descriptor,
+         len);
+     apply_quirks(vendor_id, product_id, their_usages[interface], report_descriptor, len, itf_num);
++    // Cube Pocket Keyboard shares X/Y usages between Mouse and Digitizer.
++    // Feeding absolute coordinates to the relative mouse causes runaway motion.
++    if (vendor_id == 0x21ce && product_id == 0xb907) {
++        for (auto& [id, usages] : their_usages[interface]) {
++            for (uint32_t axis : {0x00010030u, 0x00010031u}) {
++                auto it = usages.find(axis);
++                if (it != usages.end() && !it->second.is_relative) usages.erase(it);
++            }
++        }
++    }
+     assign_interface_index(interface);
+     add_synthetic_dpad_usages(their_usages[interface]);
+ 

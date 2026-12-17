@@ -1,0 +1,5 @@
+*.patch -text -whitespace
+*.bat text eol=crlf
+*.sh text eol=lf
+gradlew text eol=lf
+*.md whitespace=-blank-at-eol

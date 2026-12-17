@@ -1,0 +1,631 @@
+diff --git a/Controllers/ColorfulGPUController/ColorfulGPUControllerDetect.cpp b/Controllers/ColorfulGPUController/ColorfulGPUControllerDetect.cpp
+index c0a2016d..79dfbce4 100644
+--- a/Controllers/ColorfulGPUController/ColorfulGPUControllerDetect.cpp
++++ b/Controllers/ColorfulGPUController/ColorfulGPUControllerDetect.cpp
+@@ -76,6 +76,8 @@ REGISTER_I2C_PCI_DETECTOR("iGame GeForce RTX 4070 Ti SUPER Ultra W",       Detec
+ REGISTER_I2C_PCI_DETECTOR("iGame GeForce RTX 4070 SUPER Ultra W OC",       DetectColorfulGPUControllers,   NVIDIA_VEN, NVIDIA_RTX4070S_DEV,         COLORFUL_SUB_VEN,   COLORFUL_IGAME_RTX_4070_SUPER_ULTRA_W_OC,       0x61);
+ REGISTER_I2C_PCI_DETECTOR("iGame GeForce RTX 4070 Vulcan OC-V",            DetectColorfulGPUControllers,   NVIDIA_VEN, NVIDIA_RTX4070_DEV,          COLORFUL_SUB_VEN,   COLORFUL_IGAME_RTX_4070_VULCAN_OCV,             0x61);
+ REGISTER_I2C_PCI_DETECTOR("iGame GeForce RTX 4070 Ultra W OC-V",           DetectColorfulGPUControllers,   NVIDIA_VEN, NVIDIA_RTX4070_DEV,          COLORFUL_SUB_VEN,   COLORFUL_IGAME_RTX_4070_ULTRAW_OCV,             0x61);
++REGISTER_I2C_PCI_DETECTOR("iGame GeForce RTX 4070 (AD103)",                DetectColorfulGPUControllers,   NVIDIA_VEN, NVIDIA_RTX4070_AD103_DEV,    COLORFUL_SUB_VEN,   COLORFUL_IGAME_RTX_4070_ULTRAW_OCV,             0x61);
++REGISTER_I2C_PCI_DETECTOR("iGame GeForce RTX 4070 (AD103)",                DetectColorfulGPUControllers,   NVIDIA_VEN, NVIDIA_RTX4070_AD103_DEV,    COLORFUL_SUB_VEN,   COLORFUL_IGAME_RTX_4070_AD103_OC,               0x61);
+ REGISTER_I2C_PCI_DETECTOR("iGame GeForce RTX 4070 SUPER Ultra W OC-V",     DetectColorfulGPUControllers,   NVIDIA_VEN, NVIDIA_RTX4070S_DEV,         COLORFUL_SUB_VEN,   COLORFUL_IGAME_RTX_4070S_ULTRAW_OCV,            0x61);
+ REGISTER_I2C_PCI_DETECTOR("iGame GeForce RTX 4080 Ultra W OC-V",           DetectColorfulGPUControllers,   NVIDIA_VEN, NVIDIA_RTX4080_DEV,          COLORFUL_SUB_VEN,   COLORFUL_IGAME_RTX_4080_ULTRAW_OCV,             0x61);
+ REGISTER_I2C_PCI_DETECTOR("iGame GeForce RTX 4080 Ultra W OC-V",           DetectColorfulGPUControllers,   NVIDIA_VEN, NVIDIA_RTX4080_DEV,          COLORFUL_SUB_VEN,   COLORFUL_IGAME_RTX_4080_ULTRAW_OCV2,            0x61);
+diff --git a/Controllers/QMKController/QMKKeychronController/QMKKeychronController.cpp b/Controllers/QMKController/QMKKeychronController/QMKKeychronController.cpp
+index 92539249..242b1f15 100644
+--- a/Controllers/QMKController/QMKKeychronController/QMKKeychronController.cpp
++++ b/Controllers/QMKController/QMKKeychronController/QMKKeychronController.cpp
+@@ -10,7 +10,9 @@
+ |   SPDX-License-Identifier: GPL-2.0-or-later               |
+ \*---------------------------------------------------------*/
+ 
+-#include <string.h>
++#include <algorithm>
++#include <chrono>
++#include <cstring>
+ #include "hsv.h"
+ #include "QMKKeychronController.h"
+ #include "QMKKeychronController_Devices.h"
+@@ -156,6 +158,10 @@ QMKKeychronController::QMKKeychronController(hid_device* dev_handle, const char
+     /*-----------------------------------------------------*\
+     | Get count of LEDs                                     |
+     \*-----------------------------------------------------*/
++    if(dev_pid == KEYCHRON_K2_HE_ANSI_RGB_PID)
++    {
++        custom_effects = ReadCustomEffects();
++    }
+     CmdGetNumberLEDs(&number_leds);
+ 
+     led_info.resize(number_leds);
+@@ -650,46 +656,71 @@ void QMKKeychronController::CmdSetSpeed(unsigned char speed)
+     ViaSendCommand(QMK_VIA_CMD_CUSTOM_SET_VALUE, args, sizeof(args), NULL, 0);
+ }
+ 
++std::vector<KeychronEffect> QMKKeychronController::ReadCustomEffects()
++{
++    // A8 E0 index -> A8 E0 'K' version index count mode flags name[24].
++    std::vector<KeychronEffect> effects;
++    unsigned char count = 1;
++    for(unsigned char index = 0; index < count; index++)
++    {
++        unsigned char reply[30];
++        if(ViaSendCommandSub(KC_KEYCHRON_RGB, 0xE0, &index, 1, reply, sizeof(reply)) != sizeof(reply)
++           || reply[0] != 'K' || reply[1] != 1 || reply[2] != index || reply[3] > 32
++           || (index && reply[3] != count))
++        {
++            return {};
++        }
++        count = reply[3];
++        if(!count) break;
++        unsigned char id = reply[4];
++        const unsigned char* end = std::find(reply + 6, reply + sizeof(reply), 0);
++        if(id <= KEYCHRON_QHE_PER_KEY_RGB_EFFECT || end == reply + 6 || end == reply + sizeof(reply)
++           || std::any_of(effects.begin(), effects.end(), [id](const KeychronEffect& effect){ return effect.mode == id; }))
++        {
++            return {};
++        }
++        effects.push_back({std::string(reinterpret_cast<const char*>(reply + 6), end - (reply + 6)),
++                           id, bool(reply[5] & 1), bool(reply[5] & 2)});
++    }
++    return effects;
++}
++
+ int QMKKeychronController::ViaSendCommand
+     (
+     unsigned char       cmd,
+     unsigned char*      data_in,
+     unsigned char       data_in_size,
+     unsigned char*      data_out,
+-    unsigned char       data_out_size
++    unsigned char       data_out_size,
++    int                 subcmd
+     )
+ {
+-    /*-----------------------------------------------------*\
+-    | Standard VIA command with no sub-command              |
+-    |                                                       |
+-    | Byte 0: Command                                       |
+-    | Byte 1+: Data                                         |
+-    \*-----------------------------------------------------*/
+-    unsigned char usb_buf[KEYCHRON_QHE_PACKET_SIZE + 1];
+-
+-    memset(usb_buf, 0, sizeof(usb_buf));
+-
+-    /*-----------------------------------------------------*\
+-    | Write command, offsetting by 1 for HID report ID      |
+-    \*-----------------------------------------------------*/
+-    usb_buf[1] = cmd;
+-    memcpy(&usb_buf[2], data_in, data_in_size);
+-
+-    hid_write(dev, usb_buf, sizeof(usb_buf));
+-
+-    /*-----------------------------------------------------*\
+-    | Read response                                         |
+-    \*-----------------------------------------------------*/
+-    int bytes_received = hid_read_timeout(dev, usb_buf, sizeof(usb_buf) - 1, KEYCHRON_QHE_HID_READ_TIMEOUT);
+-
+-    if(usb_buf[0] != cmd)
++    const int prefix = subcmd < 0 ? 1 : 2;
++    if(data_in_size > KEYCHRON_QHE_PACKET_SIZE - prefix || data_out_size > KEYCHRON_QHE_PACKET_SIZE - prefix)
+     {
+-        return(-1);
++        return -1;
+     }
+ 
+-    memcpy(data_out, &usb_buf[1], data_out_size);
++    std::lock_guard<std::mutex> lock(command_mutex);
++    unsigned char request[KEYCHRON_QHE_PACKET_SIZE + 1] = {};
++    request[1] = cmd;
++    if(subcmd >= 0) request[2] = static_cast<unsigned char>(subcmd);
++    if(data_in_size) memcpy(request + 1 + prefix, data_in, data_in_size);
++    if(hid_write(dev, request, sizeof(request)) != sizeof(request)) return -1;
+ 
+-    return(bytes_received - 1);
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(KEYCHRON_QHE_HID_READ_TIMEOUT);
++    for(;;)
++    {
++        const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
++        if(left <= 0) return -1;
++        unsigned char reply[KEYCHRON_QHE_PACKET_SIZE];
++        int size = hid_read_timeout(dev, reply, sizeof(reply), static_cast<int>(left));
++        if(size <= 0) return -1;
++        // The Link can send battery telemetry and replies to other applications on the same collection.
++        if(size < prefix + data_out_size || reply[0] != cmd || (subcmd >= 0 && reply[1] != subcmd)) continue;
++        if(data_out_size) memcpy(data_out, reply + prefix, data_out_size);
++        return size - prefix;
++    }
+ }
+ 
+ int QMKKeychronController::ViaSendCommandSub
+@@ -702,37 +733,5 @@ int QMKKeychronController::ViaSendCommandSub
+     unsigned char       data_out_size
+     )
+ {
+-    /*-----------------------------------------------------*\
+-    | Standard VIA command with sub-command                 |
+-    |                                                       |
+-    | Byte 0: Command                                       |
+-    | Byte 1: Sub-Command                                   |
+-    | Byte 2+: Data                                         |
+-    \*-----------------------------------------------------*/
+-    unsigned char usb_buf[KEYCHRON_QHE_PACKET_SIZE + 1];
+-
+-    memset(usb_buf, 0, sizeof(usb_buf));
+-
+-    /*-----------------------------------------------------*\
+-    | Write command, offsetting by 1 for HID report ID      |
+-    \*-----------------------------------------------------*/
+-    usb_buf[1] = cmd;
+-    usb_buf[2] = subcmd;
+-    memcpy(&usb_buf[3], data_in, data_in_size);
+-
+-    hid_write(dev, usb_buf, sizeof(usb_buf));
+-
+-    /*-----------------------------------------------------*\
+-    | Read response                                         |
+-    \*-----------------------------------------------------*/
+-    int bytes_received = hid_read_timeout(dev, usb_buf, sizeof(usb_buf) - 1, KEYCHRON_QHE_HID_READ_TIMEOUT);
+-
+-    if(usb_buf[0] != cmd || usb_buf[1] != subcmd)
+-    {
+-        return(-1);
+-    }
+-
+-    memcpy(data_out, &usb_buf[2], data_out_size);
+-
+-    return(bytes_received - 2);
++    return ViaSendCommand(cmd, data_in, data_in_size, data_out, data_out_size, subcmd);
+ }
+diff --git a/Controllers/QMKController/QMKKeychronController/QMKKeychronController.h b/Controllers/QMKController/QMKKeychronController/QMKKeychronController.h
+index c94047d9..a03361a6 100644
+--- a/Controllers/QMKController/QMKKeychronController/QMKKeychronController.h
++++ b/Controllers/QMKController/QMKKeychronController/QMKKeychronController.h
+@@ -12,6 +12,7 @@
+ 
+ #pragma once
+ 
++#include <mutex>
+ #include <string>
+ #include <hidapi.h>
+ #include "QMKCommon.h"
+@@ -128,6 +129,14 @@ enum KeychronVIABacklightValueID
+ #define KEYCHRON_QHE_MIN_SPEED                      0x00
+ #define KEYCHRON_QHE_MAX_SPEED                      0xFF
+ 
++struct KeychronEffect
++{
++    std::string name;
++    unsigned char mode;
++    bool speed;
++    bool brightness;
++};
++
+ class QMKKeychronController
+ {
+ public:
+@@ -141,6 +150,7 @@ public:
+     std::string                             GetVersion();
+ 
+     bool                                    GetSupported();
++    const std::vector<KeychronEffect>&      GetCustomEffects() const { return custom_effects; }
+ 
+     unsigned short                          GetKeycode(unsigned short led_index);
+     unsigned short                          GetLEDCount();
+@@ -152,6 +162,9 @@ public:
+     void                                    SaveMode();
+ 
+ private:
++    std::mutex                              command_mutex;
++    std::vector<KeychronEffect>             custom_effects;
++    std::vector<KeychronEffect>             ReadCustomEffects();
+     hid_device*                             dev;
+     std::string                             kc_dongle_firmware_version;
+     std::string                             kc_firmware_version;
+@@ -193,7 +206,8 @@ private:
+         unsigned char*      data_in,
+         unsigned char       data_in_size,
+         unsigned char*      data_out,
+-        unsigned char       data_out_size
++        unsigned char       data_out_size,
++        int                 subcmd = -1
+         );
+ 
+     int ViaSendCommandSub
+diff --git a/Controllers/QMKController/QMKKeychronController/RGBController_QMKKeychron.cpp b/Controllers/QMKController/QMKKeychronController/RGBController_QMKKeychron.cpp
+index fc7b84a5..ed51cbcb 100644
+--- a/Controllers/QMKController/QMKKeychronController/RGBController_QMKKeychron.cpp
++++ b/Controllers/QMKController/QMKKeychronController/RGBController_QMKKeychron.cpp
+@@ -73,9 +73,18 @@ RGBController_QMKKeychron::RGBController_QMKKeychron(QMKKeychronController* cont
+     serial                              = controller->GetSerial();
+     version                             = controller->GetVersion();
+ 
+-    for(const kc_effect& effect : kc_effects)
++    std::vector<kc_effect> available(std::begin(kc_effects), std::end(kc_effects));
++    for(const KeychronEffect& custom : controller->GetCustomEffects())
+     {
+-        mode m;
++        int flags = MODE_FLAG_MANUAL_SAVE;
++        if(custom.speed) flags |= MODE_FLAG_HAS_SPEED;
++        if(custom.brightness) flags |= MODE_FLAG_HAS_BRIGHTNESS;
++        available.push_back({custom.name, custom.mode, flags});
++    }
++
++    for(const kc_effect& effect : available)
++    {
++        mode m{};
+         m.name   = effect.name;
+         m.value  = effect.value;
+         m.flags  = effect.flags;
+diff --git a/RGBController/RGBController.cpp b/RGBController/RGBController.cpp
+index 6951aff6..65898c3d 100644
+--- a/RGBController/RGBController.cpp
++++ b/RGBController/RGBController.cpp
+@@ -97,6 +97,8 @@ RGBController::RGBController()
+     | Initialize device thread                              |
+     \*-----------------------------------------------------*/
+     DeviceCallActive    = false;
++    CallFlag_UpdateLEDs = false;
++    CallFlag_UpdateMode = false;
+     DeviceThreadRunning = true;
+     DeviceCallThread    = new std::thread(&RGBController::DeviceCallThreadFunction, this);
+ }
+@@ -2081,9 +2083,6 @@ void RGBController::SaveMode()
+ 
+ void RGBController::DeviceCallThreadFunction()
+ {
+-    CallFlag_UpdateLEDs = false;
+-    CallFlag_UpdateMode = false;
+-
+     while(DeviceThreadRunning.load() == true)
+     {
+         /*-------------------------------------------------*\
+diff --git a/pci_ids/pci_ids.h b/pci_ids/pci_ids.h
+index d733bc87..de8ecf48 100644
+--- a/pci_ids/pci_ids.h
++++ b/pci_ids/pci_ids.h
+@@ -454,6 +454,7 @@
+ #define COLORFUL_IGAME_RTX_3080_ULTRAW_OC_10G_2                 0x150A
+ #define COLORFUL_IGAME_RTX_4060TI_ADVANCED_OC_16G               0x1400
+ #define COLORFUL_IGAME_RTX_4070_ULTRAW_OCV                      0x1500
++#define COLORFUL_IGAME_RTX_4070_AD103_OC                        0x1501
+ #define COLORFUL_IGAME_RTX_4070_VULCAN_OCV                      0x1200
+ #define COLORFUL_IGAME_RTX_4070_SUPER_ULTRA_W_OC                0x1500
+ #define COLORFUL_IGAME_RTX_4070S_ULTRAW_OCV                     0x1500
+diff --git a/serial_port/find_usb_serial_port.h b/serial_port/find_usb_serial_port.h
+index 656eeef4..5a3b76a2 100644
+--- a/serial_port/find_usb_serial_port.h
++++ b/serial_port/find_usb_serial_port.h
+@@ -28,6 +28,7 @@ struct SerialDeviceInfo
+     unsigned short  product_id;
+     std::string     port_path;
+     std::string     usb_path;
++    std::string     serial_number;
+ } ;
+ 
+ std::vector<SerialDeviceInfo> find_usb_serial_ports();
+diff --git a/serial_port/find_usb_serial_port_linux.cpp b/serial_port/find_usb_serial_port_linux.cpp
+index c37a0c24..a3e69e9c 100644
+--- a/serial_port/find_usb_serial_port_linux.cpp
++++ b/serial_port/find_usb_serial_port_linux.cpp
+@@ -243,6 +243,8 @@ std::vector<SerialDeviceInfo> find_usb_serial_ports()
+                 entry.port_path = "/dev/";
+                 entry.port_path.append(port_string);
+                 entry.usb_path = usb_path;
++                std::ifstream serial_file(entry.usb_path + "/serial");
++                std::getline(serial_file, entry.serial_number);
+ 
+                 entry.vendor_id = strtol(vendor_string.c_str(), NULL, 16);
+                 entry.product_id = strtol(product_string.c_str(), NULL, 16);
+diff --git a/serial_port/find_usb_serial_port_win.cpp b/serial_port/find_usb_serial_port_win.cpp
+index 88f91f4d..c1a66c48 100644
+--- a/serial_port/find_usb_serial_port_win.cpp
++++ b/serial_port/find_usb_serial_port_win.cpp
+@@ -13,12 +13,14 @@
+ #include <initguid.h>
+ #include <windows.h>
+ #include <Setupapi.h>
++#include <cfgmgr32.h>
+ 
+ //Buffer length
+ #define BUFF_LEN 20
+ 
+ #pragma comment (lib, "Setupapi.lib")
+ #pragma comment(lib, "advapi32")
++#pragma comment(lib, "cfgmgr32")
+ 
+ /*---------------------------------------------------------------------*\
+ |                                                                       |
+@@ -132,6 +134,24 @@ std::vector<std::string> find_usb_serial_port(unsigned short vid, unsigned short
+ 
+ }   /* find_usb_serial_port() */
+ 
++static std::string GetUSBSerialNumber(DEVINST device, bool composite_interface)
++{
++    if(composite_interface && CM_Get_Parent(&device, device, 0) != CR_SUCCESS)
++    {
++        return {};
++    }
++
++    char instance_id[MAX_DEVICE_ID_LEN];
++    if(CM_Get_Device_IDA(device, instance_id, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS)
++    {
++        return {};
++    }
++
++    const char* serial = strrchr(instance_id, '\\');
++    // Windows generates a location-based instance ID for devices without a serial.
++    return serial && !strchr(serial, '&') ? serial + 1 : "";
++}
++
+ std::vector<SerialDeviceInfo> find_usb_serial_ports()
+ {
+     std::vector<SerialDeviceInfo>  ret_vector;
+@@ -206,6 +226,7 @@ std::vector<SerialDeviceInfo> find_usb_serial_ports()
+                             SerialDeviceInfo entry;
+                             entry.port_path = pszPortName;
+                             entry.usb_path = szBuffer;
++                            entry.serial_number = GetUSBSerialNumber(DeviceInfoData.DevInst, strstr(szBuffer, "&MI_") != NULL);
+ 
+                             entry.vendor_id = (unsigned short)strtol(vid_str, NULL, 16);
+                             entry.product_id = (unsigned short)strtol(pid_str, NULL, 16);
+diff --git a/serial_port/serial_port.cpp b/serial_port/serial_port.cpp
+index 04028c50..ce2ff2ac 100644
+--- a/serial_port/serial_port.cpp
++++ b/serial_port/serial_port.cpp
+@@ -339,6 +339,7 @@ bool serial_port::serial_open()
+     if(flock(file_descriptor, LOCK_EX | LOCK_NB) < 0)
+     {
+         close(file_descriptor);
++        file_descriptor = -1;
+         return false;
+     }
+ 
+diff --git a/Controllers/LumiLCDController/LumiLCDController_Windows_Linux.cpp b/Controllers/LumiLCDController/LumiLCDController_Windows_Linux.cpp
+new file mode 100644
+index 00000000..e6c1bc8d
+--- /dev/null
++++ b/Controllers/LumiLCDController/LumiLCDController_Windows_Linux.cpp
+@@ -0,0 +1,243 @@
++/*---------------------------------------------------------*\
++| LumiLCDController_Windows_Linux.cpp                       |
++|                                                           |
++|   Backlight control for ID-COOLING rev C USB LCD panels   |
++|                                                           |
++|   This file is part of the OpenRGB project                |
++|   SPDX-License-Identifier: GPL-2.0-or-later               |
++\*---------------------------------------------------------*/
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <memory>
++#include <thread>
++#include "DetectionManager.h"
++#include "LogManager.h"
++#include "serial_port.h"
++
++namespace
++{
++using namespace std::chrono_literals;
++using Packet = std::array<unsigned char, 250>;
++
++constexpr char panel_name[] = "ID-COOLING LCD (Lumi)";
++constexpr unsigned int baud_rate = 115200;
++
++bool IsAwakePanel(const SerialDeviceInfo& port)
++{
++    // These VID/PIDs also identify unrelated Linux USB serial gadgets.
++    return port.serial_number == "20080411"
++        && ((port.vendor_id == 0x1D6B && (port.product_id == 0x0121 || port.product_id == 0x0106))
++         || (port.vendor_id == 0x0525 && port.product_id == 0xA4A7));
++}
++
++bool IsWakePort(const SerialDeviceInfo& port)
++{
++    return port.vendor_id == 0x1A86 && port.product_id == 0xCA21 && port.serial_number == "CT21INCH";
++}
++
++bool WritePacket(serial_port& port, Packet& packet)
++{
++    int written = 0;
++    while(written < static_cast<int>(packet.size()))
++    {
++        int count = port.serial_write(reinterpret_cast<char*>(packet.data()) + written, static_cast<int>(packet.size()) - written);
++        if(count <= 0)
++        {
++            return false;
++        }
++        written += count;
++    }
++    return true;
++}
++
++std::string IdentifyPanel(serial_port& port)
++{
++    Packet hello = {0x01, 0xEF, 0x69, 0, 0, 0, 1, 0, 0, 0, 0xC5, 0xD3};
++    port.serial_flush_rx();
++    if(!WritePacket(port, hello))
++    {
++        return {};
++    }
++
++    char response[24] = {};
++    int received = 0;
++    auto deadline = std::chrono::steady_clock::now() + 1s;
++    while(received < 23 && std::chrono::steady_clock::now() < deadline)
++    {
++        int count = port.serial_read(response + received, 23 - received);
++        if(count > 0)
++        {
++            received += count;
++            if(response[received - 1] == '\0')
++            {
++                break;
++            }
++        }
++        else
++        {
++            std::this_thread::sleep_for(10ms);
++        }
++    }
++
++    std::string id(response);
++    id = id.substr(0, id.find_first_of("\r\n"));
++    return id.compare(0, 4, "chs_") == 0 ? id : "";
++}
++
++/**------------------------------------------------------------------*\
++    @name ID-COOLING LCD (Lumi)
++    @category Cooler
++    @type USB Serial
++    @save :x:
++    @direct :x:
++    @effects :x:
++    @detectors DetectLumiLCD
++    @comment On and Off control the panel backlight during media playback.
++\*-------------------------------------------------------------------*/
++class RGBController_LumiLCD : public RGBController
++{
++public:
++    RGBController_LumiLCD(std::unique_ptr<serial_port> port, const std::string& path, const std::string& id)
++        : port(std::move(port))
++    {
++        name        = panel_name;
++        vendor      = "ID-COOLING";
++        type        = DEVICE_TYPE_COOLER;
++        description = "Rev C LCD backlight";
++        location    = "Serial: " + path;
++        version     = id;
++
++        mode on;
++        on.name           = "On";
++        on.flags          = MODE_FLAG_HAS_BRIGHTNESS;
++        on.color_mode     = MODE_COLORS_NONE;
++        on.brightness_min = 1;
++        on.brightness_max = 100;
++        on.brightness     = 100;
++        modes.push_back(on);
++
++        mode off;
++        off.name       = "Off";
++        off.value      = 1;
++        off.color_mode = MODE_COLORS_NONE;
++        modes.push_back(off);
++
++        // Home Assistant requests Static for a plain light.turn_on. Append it
++        // so existing profiles retain their On and Off mode indices.
++        mode steady = on;
++        steady.name = "Static";
++        modes.push_back(steady);
++
++        zone backlight;
++        backlight.name       = "Backlight";
++        backlight.type       = ZONE_TYPE_SINGLE;
++        backlight.leds_min   = 1;
++        backlight.leds_max   = 1;
++        backlight.leds_count = 1;
++        zones.push_back(backlight);
++        leds.resize(1);
++        leds[0].name = "Backlight";
++        SetupColors();
++    }
++
++    ~RGBController_LumiLCD() override
++    {
++        Shutdown();
++    }
++
++    void DeviceUpdateMode() override
++    {
++        // SET_BRIGHTNESS leaves USB and playback running, like Lumi's GUI switch.
++        Packet packet = {0x7B, 0xEF, 0x69, 0, 0, 0, 1, 0, 0, 0};
++        const mode& selected = modes[active_mode];
++        if(selected.flags & MODE_FLAG_HAS_BRIGHTNESS)
++        {
++            packet[10] = static_cast<unsigned char>(std::clamp(selected.brightness, 1U, 100U) * 255 / 100);
++        }
++
++        if(!WritePacket(*port, packet))
++        {
++            LOG_WARNING("[%s] Could not set the backlight on %s", panel_name, location.c_str());
++        }
++        else
++        {
++            LOG_DEBUG("[%s] Set backlight to %u/255 on %s", panel_name, static_cast<unsigned int>(packet[10]), location.c_str());
++        }
++    }
++
++private:
++    std::unique_ptr<serial_port> port;
++};
++
++DetectedControllers DetectLumiLCD()
++{
++    auto ports = find_usb_serial_ports();
++
++    // On cold start the panel may only expose its wake port. Once awake it
++    // can expose both ports, but only the CDC gadget accepts LCD commands.
++    for(int attempt = 0; attempt < 15; ++attempt)
++    {
++        auto awake_count = std::count_if(ports.begin(), ports.end(), IsAwakePanel);
++        auto wake_count  = std::count_if(ports.begin(), ports.end(), IsWakePort);
++        if(awake_count >= wake_count)
++        {
++            break;
++        }
++
++        for(const auto& info : ports)
++        {
++            if(IsWakePort(info))
++            {
++                serial_port wake;
++                if(wake.serial_open(info.port_path.c_str(), baud_rate))
++                {
++                    wake.serial_set_dtr(true);
++                    wake.serial_set_rts(true);
++                }
++            }
++        }
++        std::this_thread::sleep_for(1s);
++        ports = find_usb_serial_ports();
++    }
++
++    DetectedControllers detected;
++    for(const auto& info : ports)
++    {
++        if(!IsAwakePanel(info))
++        {
++            continue;
++        }
++
++        auto port = std::make_unique<serial_port>();
++        if(!port->serial_open(info.port_path.c_str(), baud_rate))
++        {
++            LOG_WARNING("[%s] Cannot open %s", panel_name, info.port_path.c_str());
++            continue;
++        }
++        port->serial_set_dtr(true);
++        port->serial_set_rts(true);
++
++        auto id = IdentifyPanel(*port);
++        if(id.empty())
++        {
++            std::this_thread::sleep_for(1s);
++            id = IdentifyPanel(*port);
++        }
++        if(!id.empty())
++        {
++            detected.push_back(new RGBController_LumiLCD(std::move(port), info.port_path, id));
++        }
++    }
++    return detected;
++}
++}
++
++REGISTER_DETECTOR("ID-COOLING LCD (Lumi)", DetectLumiLCD);
++
++#ifdef __linux__
++REGISTER_CUSTOM_UDEV_RULE(lumi_lcd_wake, "ID-COOLING LCD wake port", "SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"1a86\", ATTRS{idProduct}==\"ca21\", ATTRS{serial}==\"CT21INCH\", TAG+=\"uaccess\"");
++REGISTER_CUSTOM_UDEV_RULE(lumi_lcd_cdc, "ID-COOLING LCD serial port", "SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"1d6b\", ATTRS{idProduct}==\"0121|0106\", ATTRS{serial}==\"20080411\", TAG+=\"uaccess\"");
++REGISTER_CUSTOM_UDEV_RULE(lumi_lcd_legacy, "ID-COOLING LCD serial port (legacy)", "SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"0525\", ATTRS{idProduct}==\"a4a7\", ATTRS{serial}==\"20080411\", TAG+=\"uaccess\"");
++#endif

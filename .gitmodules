@@ -1,0 +1,19 @@
+[submodule "keychron/qmk"]
+	path = firmware/keychron-k2-he-ansi/vendor/qmk
+	url = https://github.com/Keychron/qmk_firmware.git
+	shallow = true
+[submodule "keychron/lodestone"]
+	path = firmware/keychron-k2-he-ansi/vendor/lodestone
+	url = https://github.com/qt715/lodestone.git
+[submodule "nillkin/remapper"]
+	path = firmware/nillkin-cube-pocket-kb-nice-nano/vendor/remapper
+	url = https://github.com/jfedor2/hid-remapper
+	shallow = true
+[submodule "nillkin/nrf"]
+	path = firmware/nillkin-cube-pocket-kb-nice-nano/vendor/nrf
+	url = https://github.com/nrfconnect/sdk-nrf
+	shallow = true
+[submodule "openrgb/upstream"]
+	path = software/openrgb/vendor/openrgb
+	url = https://gitlab.com/CalcProgrammer1/OpenRGB
+	shallow = true

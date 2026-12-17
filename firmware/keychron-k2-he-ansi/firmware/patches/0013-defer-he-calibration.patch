@@ -1,0 +1,151 @@
+diff --git a/keyboards/keychron/common/analog_matrix/analog_matrix.c b/keyboards/keychron/common/analog_matrix/analog_matrix.c
+index fc318ed..d79c07d 100644
+--- a/keyboards/keychron/common/analog_matrix/analog_matrix.c
++++ b/keyboards/keychron/common/analog_matrix/analog_matrix.c
+@@ -27,6 +27,9 @@
+ #include "sqrt.h"
+ #include "game_controller_common.h"
+ #include "nvm_eeprom_eeconfig_internal.h"
++#if defined(LK_WIRELESS_ENABLE) && !defined(DISABLE_REPORT_BUFFER)
++#    include "report_buffer.h"
++#endif
+ 
+ #ifndef CAL_SAMPL_CNT
+ #    define CAL_SAMPL_CNT 8
+@@ -275,6 +278,10 @@ void analog_matrix_eeprom_update(const void *buf, void *addr, size_t len) {
+     eeprom_update_block(buf, addr, len);
+ }
+ 
++// Keep the latest automatic correction for each switch in saved_calib_values.
++// One bit per switch coalesces updates without a fixed-length FIFO.
++static matrix_row_t pending_calibration[MATRIX_ROWS];
++
+ static void save_calibration_value(uint8_t row, uint8_t col) {
+     static uint8_t eeprom_calibrated;
+ 
+@@ -286,6 +293,9 @@ static void save_calibration_value(uint8_t row, uint8_t col) {
+     uint32_t offset = OFFSET_CALIBRATED_DATA_START + (&saved_calib_values[row][col]-&saved_calib_values[0][0])* sizeof(saved_calib_values[0][0]);
+     he_eeprom_write_block(&saved_calib_values[row][col], (void *)(EXTERNAL_EEPROM_OFFSET + offset), sizeof(saved_calib_values[0][0]));
+ 
++    // Factory reset disables the emulated EEPROM before reloading the external copy.
++    if (!eeconfig_is_enabled()) return;
++
+     // Save a copy to emulated EEPROM
+     if (!eeconfig_is_kb_datablock_valid()) eeprom_update_dword(EECONFIG_KEYBOARD, (EECONFIG_KB_DATA_VERSION));
+ 
+@@ -293,6 +303,32 @@ static void save_calibration_value(uint8_t row, uint8_t col) {
+     analog_matrix_eeprom_update(&saved_calib_values[row][col], (void *)offset, sizeof(saved_calib_values[0][0]));
+ }
+ 
++static bool calibration_save_idle(void) {
++    extern matrix_row_t analog_raw_matrix[MATRIX_ROWS];
++    if (cali_state != CALIB_OFF || last_input_activity_elapsed() < 500) return false;
++#if defined(LK_WIRELESS_ENABLE) && !defined(DISABLE_REPORT_BUFFER)
++    if (!report_buffer_is_empty() || report_buffer_get_retry()) return false;
++#endif
++    for (uint8_t row = 0; row < MATRIX_ROWS; ++row) {
++        if (matrix_get_row(row) || analog_raw_matrix[row] || virtual_matrix[row]) return false;
++    }
++    return true;
++}
++
++void analog_matrix_save_pending_calibration(bool flush_all) {
++    for (uint8_t row = 0; row < MATRIX_ROWS; ++row) {
++        if (!pending_calibration[row]) continue;
++        if (!flush_all && !calibration_save_idle()) return;
++        for (uint8_t col = 0; col < MATRIX_COLS; ++col) {
++            matrix_row_t bit = (matrix_row_t)1 << col;
++            if (!(pending_calibration[row] & bit)) continue;
++            save_calibration_value(row, col);
++            pending_calibration[row] &= ~bit;
++            if (!flush_all) return;
++        }
++    }
++}
++
+ static void save_calibration_values(void) {
+     // Save to external EEPROM
+     static uint8_t eeprom_calibrated;
+@@ -552,10 +588,10 @@ void auto_caliration_check(uint8_t row, uint8_t col, uint16_t value) {
+                     calib_values[row][col].full_travel = p->value.full_travel + BOTTOM_JITTER;
+ 
+                     if (abs(saved_calib_values[row][col].zero_travel - calib_values[row][col].zero_travel) > 15 || abs(saved_calib_values[row][col].full_travel - calib_values[row][col].full_travel) > 50) {
+-                        /* Save */
++                        // Apply now, persist after typing stops.
+                         saved_calib_values[row][col].zero_travel = calib_values[row][col].zero_travel;
+                         saved_calib_values[row][col].full_travel = calib_values[row][col].full_travel;
+-                        save_calibration_value(row, col);
++                        pending_calibration[row] |= (matrix_row_t)1 << col;
+                     } else {
+                         calib_values[row][col].full_travel = p->value.full_travel - 15;
+                     }
+@@ -624,6 +660,9 @@ static void analog_matrix_eeconfig_migrate(void) {
+ }
+ 
+ void analog_matrix_eeconfig_init(void) {
++    // Wake and factory reset reload the table. Preserve pending corrections first.
++    analog_matrix_save_pending_calibration(true);
++
+     bool reset_profiles = false;
+     if (!eeconfig_is_enabled()) {
+         eeconfig_init();
+@@ -802,6 +841,8 @@ bool set_calibrate(uint8_t *data) {
+ 
+     switch (new_cali_state) {
+         case CALIB_ZERO_TRAVEL_MANUAL:
++            // Manual sampling can replace saved_calib_values, even if cancelled.
++            analog_matrix_save_pending_calibration(true);
+             cali_state = data[0];
+             cur_calib  = 0;
+             memset(calibrate_values, 0, MATRIX_ROWS * MATRIX_COLS * CAL_SAMPL_CNT * sizeof(calibrate_values[0][0][0]));
+diff --git a/keyboards/keychron/common/analog_matrix/analog_matrix.h b/keyboards/keychron/common/analog_matrix/analog_matrix.h
+index 455edae..f008e6b 100644
+--- a/keyboards/keychron/common/analog_matrix/analog_matrix.h
++++ b/keyboards/keychron/common/analog_matrix/analog_matrix.h
+@@ -109,6 +109,7 @@
+ 
+ void analog_matrix_init(void);
+ void analog_matrix_eeconfig_init(void);
++void analog_matrix_save_pending_calibration(bool flush_all);
+ bool update_raw_value(uint8_t row, uint8_t col, uint16_t value);
+ void update_travel_configs(void);
+ void update_key_config(uint8_t row, uint8_t col);
+diff --git a/keyboards/keychron/common/keychron_task.c b/keyboards/keychron/common/keychron_task.c
+index 183a368..12842cc 100644
+--- a/keyboards/keychron/common/keychron_task.c
++++ b/keyboards/keychron/common/keychron_task.c
+@@ -27,6 +27,9 @@
+ #endif
+ #ifdef ANANLOG_MATRIX
+ #include "profile.h"
++#    ifdef LK_WIRELESS_ENABLE
++#        include "lpm.h"
++#    endif
+ #endif
+ 
+ __attribute__((weak)) bool process_record_keychron_kb(uint16_t keycode, keyrecord_t *record) {
+@@ -161,6 +164,24 @@ bool led_matrix_indicators_kb(void) {
+ }
+ #endif
+ 
++#ifdef ANANLOG_MATRIX
++bool shutdown_kb(bool jump_to_bootloader) {
++    if (!shutdown_user(jump_to_bootloader)) return false;
++    analog_matrix_save_pending_calibration(true);
++    return true;
++}
++
++#    ifdef LK_WIRELESS_ENABLE
++void lpm_pre_enter_low_power(void) {
++    analog_matrix_save_pending_calibration(true);
++}
++#    endif
++#endif
++
+ void housekeeping_task_kb(void) {
+     keychron_task();
++#ifdef ANANLOG_MATRIX
++    // Allow a fresh scan and wireless ACK processing between switch writes.
++    analog_matrix_save_pending_calibration(false);
++#endif
+ }

@@ -1,0 +1,17 @@
+--- a/keyboards/keychron/common/keychron_raw_hid.c
++++ b/keyboards/keychron/common/keychron_raw_hid.c
+@@ -128,7 +128,14 @@
+ #    endif
+ }
+ 
++#ifdef KEYMAP_RAW_HID_ENABLE
++extern bool keymap_raw_hid_rx(uint8_t src, uint8_t *data, uint8_t length);
++#endif
++
+ bool kc_raw_hid_rx(uint8_t src, uint8_t *data, uint8_t length) {
++#ifdef KEYMAP_RAW_HID_ENABLE
++    if (keymap_raw_hid_rx(src, data, length)) return true;
++#endif
+ #    if defined(ANANLOG_MATRIX) && defined(VIA_ENABLE)
+     if (src == RAW_HID_SRC_USB && data[0] == id_get_keyboard_value && data[1] == id_switch_matrix_state) {
+         send_analog_matrix(data, length);

@@ -1,0 +1,36 @@
+{
+  "title": "TCL S55H",
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Choose a soundbar",
+        "data": {"address": "Soundbar"}
+      },
+      "confirm": {
+        "title": "Add TCL S55H?",
+        "description": "Connect to the soundbar at Bluetooth address {address}?"
+      }
+    },
+    "abort": {
+      "already_configured": "This soundbar is already configured.",
+      "unsupported_device": "This device was not recognized as a TCL S55H.",
+      "no_devices_found": "No available TCL S55H found. Wake the soundbar, disconnect TCL Home and check that your Bluetooth adapter or proxy supports active connections."
+    }
+  },
+  "entity": {
+    "button": {"pairing": {"name": "Bluetooth audio pairing"}},
+    "number": {"bass": {"name": "Bass"}, "treble": {"name": "Treble"}},
+    "select": {
+      "source": {"name": "Input source"},
+      "eq": {"name": "Sound mode"},
+      "profile": {"name": "AI Sonic profile"}
+    },
+    "switch": {
+      "dts": {"name": "DTS Virtual:X"},
+      "night": {"name": "Night mode"},
+      "surround": {"name": "Surround enhance"},
+      "dialogue": {"name": "Dialogue enhance"}
+    }
+  }
+}

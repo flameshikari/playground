@@ -1,0 +1,57 @@
+manifest:
+  projects:
+  - name: zephyr
+    path: zephyr
+    revision: ncs-v3.4.2
+    url: https://github.com/nrfconnect/sdk-zephyr
+    west-commands: scripts/west-commands.yml
+  - name: mcuboot
+    path: bootloader/mcuboot
+    revision: ncs-v3.4.2
+    url: https://github.com/nrfconnect/sdk-mcuboot
+  - name: mbedtls
+    path: modules/crypto/mbedtls
+    revision: ncs-v3.4.2
+    url: https://github.com/nrfconnect/sdk-mbedtls
+  - name: oberon-psa-crypto
+    path: modules/crypto/oberon-psa-crypto
+    revision: ncs-v3.4.2
+    url: https://github.com/nrfconnect/sdk-oberon-psa-crypto
+  - name: nrfxlib
+    path: nrfxlib
+    revision: v3.4.2
+    url: https://github.com/nrfconnect/sdk-nrfxlib
+  - name: trusted-firmware-m
+    path: modules/tee/tf-m/trusted-firmware-m
+    revision: ncs-v3.4.2
+    url: https://github.com/nrfconnect/sdk-trusted-firmware-m
+  - name: hal_nordic
+    path: modules/hal/nordic
+    revision: 2a63cca4ebae128e77b02d735525645b701b1ebf
+    url: https://github.com/nrfconnect/sdk-hal_nordic
+  - name: cmsis
+    path: modules/hal/cmsis
+    revision: 512cc7e895e8491696b61f7ba8066b4a182569b8
+    url: https://github.com/zephyrproject-rtos/cmsis
+  - name: cmsis_6
+    path: modules/hal/cmsis_6
+    revision: 30a859f44ef8ab4dc8f84b03ed586fd16ccf9d74
+    url: https://github.com/zephyrproject-rtos/CMSIS_6
+  - name: nrf_hw_models
+    path: modules/bsim_hw_models/nrf_hw_models
+    revision: 158b9710d6e10c57b2c623f8f4178f0bbc85c23f
+    url: https://github.com/zephyrproject-rtos/nrf_hw_models
+  - name: picolibc
+    path: modules/lib/picolibc
+    revision: 01254932e8e81085817ed61fd858648584ffe37c
+    url: https://github.com/zephyrproject-rtos/picolibc
+  - name: segger
+    path: modules/debug/segger
+    revision: 50892fdbcf2f570e67baa72b8894a66b16946f72
+    url: https://github.com/zephyrproject-rtos/segger
+  - name: zcbor
+    path: modules/lib/zcbor
+    revision: 9164bd18dcd88ff9d9ef98279501fc1093571017
+    url: https://github.com/zephyrproject-rtos/zcbor
+  self:
+    path: nrf

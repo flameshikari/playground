@@ -1,0 +1,3 @@
+# Merge into configuration.yaml. Store the SHA-256 digest in secrets.yaml.
+atv_alice_voice_input:
+  key_sha256: !secret atv_alice_voice_input_sha256
