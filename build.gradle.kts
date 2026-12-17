@@ -3,7 +3,7 @@ buildscript {
     dependencies {
         constraints {
             classpath("com.google.guava:guava:33.7.2-jre")
-            classpath("org.apache.commons:commons-lang3:3.18.0")
+            classpath("org.apache.commons:commons-lang3:3.22.0")
             classpath("org.bitbucket.b_c:jose4j:0.9.6")
             classpath("org.bouncycastle:bcprov-jdk18on:1.87")
             classpath("org.bouncycastle:bcpkix-jdk18on:1.87")
