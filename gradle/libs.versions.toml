@@ -6,7 +6,7 @@ xposed = "82"
 annotation = "1.10.0"
 junit = "6.0.3"
 jadx = "1.5.5"
-slf4j = "2.0.17"
+slf4j = "2.0.20"
 material = "1.13.0"
 
 [libraries]
