@@ -1,0 +1,33 @@
+listen:
+  name: Голосовой ввод через Алису
+  description: Запускает навык на Яндекс Станции и возвращает распознанный текст.
+  fields:
+    station:
+      name: Яндекс Станция
+      required: true
+      selector:
+        entity:
+          domain: media_player
+    skill:
+      name: Название навыка
+      required: true
+      selector:
+        text:
+    prompt:
+      name: Вопрос Алисы
+      required: true
+      selector:
+        text:
+    request_id:
+      name: Идентификатор запроса
+      selector:
+        text:
+cancel:
+  name: Отменить голосовой ввод
+  description: Останавливает ожидание ответа для указанного запроса.
+  fields:
+    request_id:
+      name: Идентификатор запроса
+      required: true
+      selector:
+        text:
