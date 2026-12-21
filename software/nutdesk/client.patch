@@ -1,0 +1,1218 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 023a7aa..b695841 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -4,6 +4,16 @@ All notable changes to NutDesk are recorded here. The format follows
+ [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and NutDesk uses
+ [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+ 
++## [Unreleased]
++
++### Changed
++
++- Tray status icons now use the battery artwork from the installed Windows symbol fonts, including
++  charge bands, mains power, offline and reconnecting states. Icons follow the taskbar theme and DPI, with
++  native DirectWrite grayscale antialiasing with monitor gamma/contrast, explicit alpha masks, a disposable icon
++  cache and a fallback to the bundled artwork.
++  Uses the full-size MobBattery Fluent glyphs at their native pixel size for a clear tray outline.
++
+ ## [1.0.0] - 2026-09-21
+ 
+ First release of NutDesk. Changes are relative to
+diff --git a/README.md b/README.md
+index 0e1c445..af73bbd 100644
+--- a/README.md
++++ b/README.md
+@@ -27,6 +27,10 @@ the battery gets too low or when the server asks every client to go down.
+ - **Dashboard** with ring gauges for battery charge, load, input and output voltage, battery voltage and
+   frequency, a status badge, and connect / disconnect / settings commands in the header.
+ - **Light, dark or follow-Windows theme**, chosen from the application menu.
++- **Native Windows battery icon in the tray**, rendered from the installed Segoe Fluent Icons font (Segoe MDL2
++  Assets on Windows 10). It shows the charge band and mains connection, follows the taskbar theme and DPI,
++  and distinguishes offline and reconnecting states. If the system font is unavailable, the bundled status
++  icon remains available.
+ - **Windows notifications** for 11 events, with critical alerts that stay on screen until you dismiss them.
+ - **Email notifications** over SMTP, with an outbox that survives network outages and restarts.
+ - **Automatic shutdown** on battery charge or runtime limits, or on a forced shutdown (FSD) from the server.
+@@ -279,6 +283,13 @@ msbuild NutDesk.sln -restore -p:Configuration=Release
+ The output lands in `src\NutDesk\bin\Release\`. The version number is set in one place,
+ `Directory.Build.props`.
+ 
++The native tray icons can be checked on Windows without connecting to a UPS. The check covers charge and mains
++states, themes, icon sizes, transparency, fallback, caching, native-handle disposal and the main form integration:
++
++```powershell
++powershell -NoProfile -Sta -ExecutionPolicy Bypass -File tools/tests/Test-SystemBatteryIcons.ps1 -BuildDirectory src/NutDesk/bin/Release
++```
++
+ The solution has two projects:
+ 
+ - `src/NutDesk` - the application: a WinForms shell that hosts the WPF dashboard, preferences, event log and update
+@@ -315,3 +326,7 @@ Network UPS Tools is a separate project, found at
+ This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+ warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the [GNU General Public License](LICENSE) for
+ more details.
++
++The native DirectWrite tray glyph renderer adapts the rendering approach from
++[OmniSSHAgent](https://github.com/flameshikari/omnisshagent), licensed under Apache-2.0.
++See `LICENSES/Apache-2.0.txt`.
+diff --git a/src/NutDesk.Common/NutDesk.Common.csproj b/src/NutDesk.Common/NutDesk.Common.csproj
+index b1cf266..f102f27 100644
+--- a/src/NutDesk.Common/NutDesk.Common.csproj
++++ b/src/NutDesk.Common/NutDesk.Common.csproj
+@@ -50,6 +50,10 @@
+     <EmbeddedResource Include="Properties\Resources.resx" />
+   </ItemGroup>
+   <ItemGroup>
++    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies">
++      <Version>1.0.3</Version>
++      <PrivateAssets>all</PrivateAssets>
++    </PackageReference>
+     <PackageReference Include="Octokit">
+       <Version>13.0.1</Version>
+     </PackageReference>
+diff --git a/src/NutDesk/MainForm.cs b/src/NutDesk/MainForm.cs
+index fbd520b..3ac1f3f 100644
+--- a/src/NutDesk/MainForm.cs
++++ b/src/NutDesk/MainForm.cs
+@@ -125,6 +125,7 @@ public UPS_Device UPS_Device
+         public MainForm()
+         {
+             InitializeComponent();
++            systemBatteryIcons = new Tray.SystemBatteryIcons(components);
+             WireEvents();
+         }
+ 
+@@ -273,7 +274,7 @@ private void NutDesk_Load(object sender, EventArgs e)
+             // Initializes the state of the NotifyICon, the connection to the Nut server and the application icons
+             NotifyIcon.Visible = false;
+             // The frame drawn for the notification area's own size: the default frame is shrunk and blurred there.
+-            NotifyIcon.Icon = GetIcon(Start_Tray_Icon, SystemInformation.SmallIconSize);
++            NotifyIcon.Icon = GetTrayIcon(Start_Tray_Icon);
+             UpdateNotifyIconStr?.Invoke(null, null);
+             ActualAppIconIdx = Start_App_Icon;
+             UpdateIcon_NotifyIcon();
+@@ -324,6 +325,7 @@ private void ApplyModernLook()
+             // Built before the dashboard so the menu is complete the first time it is mirrored.
+             BuildLogMenu();
+             BuildThemeMenu();
++            if (serviceMenu == null) BuildServiceMenu();
+ 
+             EnsureDashboard();
+ 
+@@ -2166,12 +2168,41 @@ private void UpdateIcon_NotifyIcon()
+                 var TmpTrayIDX = ActualAppIconIdx | Tmp_Win_Mode;
+                 LogFile.LogTracing("New Icon Value For Systray : " + TmpTrayIDX.ToString(), LogLvl.LOG_DEBUG, this);
+                 LogFile.LogTracing("New Icon Value For Gui : " + TmpGuiIDX.ToString(), LogLvl.LOG_DEBUG, this);
+-                NotifyIcon.Icon = GetIcon(TmpTrayIDX, SystemInformation.SmallIconSize);
++                NotifyIcon.Icon = GetTrayIcon(TmpTrayIDX);
+                 Icon = GetIcon(TmpGuiIDX);
+                 LastAppIconIdx = ActualAppIconIdx;
+             }
+         }
+ 
++        private readonly Tray.SystemBatteryIcons systemBatteryIcons;
++
++        private System.Drawing.Icon GetTrayIcon(int status)
++        {
++            var size = Tray.SystemBatteryIcons.GetTraySize();
++            // AppIconIdx also carries the window's theme during startup; only the taskbar theme belongs here.
++            var trayStatus = ((AppIconIdx)status & ~AppIconIdx.WIN_DARK) |
++                (WinDarkMode ? AppIconIdx.WIN_DARK : 0);
++            return systemBatteryIcons.TryGetIcon(trayStatus, size) ?? GetIcon((int)trayStatus, size);
++        }
++
++        // Shell theme changes also affect the tray when the UPS state has not changed.
++        protected override void WndProc(ref Message message)
++        {
++            const int WM_SETTINGCHANGE = 0x001A;
++            const int WM_THEMECHANGED = 0x031A;
++            const int WM_DPICHANGED = 0x02E0;
++            base.WndProc(ref message);
++            if ((message.Msg == WM_SETTINGCHANGE || message.Msg == WM_THEMECHANGED || message.Msg == WM_DPICHANGED) &&
++                systemBatteryIcons != null && !IsDisposed && !Disposing)
++            {
++                WinDarkMode = Convert.ToInt32(Microsoft.Win32.Registry.GetValue(
++                    @"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize",
++                    "SystemUsesLightTheme", 0)) == 0;
++                LastAppIconIdx = -1;
++                UpdateIcon_NotifyIcon();
++            }
++        }
++
+         // The 24 status icons, keyed by the AppIconIdx combination that names them: 5 charge levels x on mains or on
+         // battery, plus offline and retry, each in a light (glyph for a light background) and a dark (+WIN_DARK) variant.
+         private static readonly Dictionary<int, Func<System.Drawing.Icon>> StatusIcons = new Dictionary<int, Func<System.Drawing.Icon>>
+diff --git a/src/NutDesk/NutDesk.csproj b/src/NutDesk/NutDesk.csproj
+index 4ca6b25..05d5bac 100644
+--- a/src/NutDesk/NutDesk.csproj
++++ b/src/NutDesk/NutDesk.csproj
+@@ -46,6 +46,7 @@
+     <Reference Include="System.Deployment" />
+     <Reference Include="System.Drawing" />
+     <Reference Include="System.Net.Http" />
++    <Reference Include="System.ServiceProcess" />
+     <Reference Include="System.Windows.Forms" />
+     <Reference Include="System.Xaml" />
+     <Reference Include="System.Xml" />
+@@ -255,6 +256,10 @@
+     <PackageReference Include="Newtonsoft.Json">
+       <Version>13.0.3</Version>
+     </PackageReference>
++    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies">
++      <Version>1.0.3</Version>
++      <PrivateAssets>all</PrivateAssets>
++    </PackageReference>
+     <PackageReference Include="Octokit">
+       <Version>13.0.1</Version>
+     </PackageReference>
+@@ -264,6 +269,16 @@
+       <Link>Properties\SharedAssemblyInfo.cs</Link>
+     </Compile>
+   </ItemGroup>
++  <ItemGroup>
++    <Content Include="..\..\LICENSES\Apache-2.0.txt">
++      <Link>LICENSES\Apache-2.0.txt</Link>
++      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
++    </Content>
++    <Content Include="..\..\THIRD-PARTY-NOTICES.txt">
++      <Link>THIRD-PARTY-NOTICES.txt</Link>
++      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
++    </Content>
++  </ItemGroup>
+   <ItemGroup>
+     <AssemblyAttributes Include="AssemblyVersion">
+       <_Parameter1>$(Version)</_Parameter1>
+diff --git a/LICENSES/Apache-2.0.txt b/LICENSES/Apache-2.0.txt
+new file mode 100644
+index 0000000..261eeb9
+--- /dev/null
++++ b/LICENSES/Apache-2.0.txt
+@@ -0,0 +1,201 @@
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   APPENDIX: How to apply the Apache License to your work.
++
++      To apply the Apache License to your work, attach the following
++      boilerplate notice, with the fields enclosed by brackets "[]"
++      replaced with your own identifying information. (Don't include
++      the brackets!)  The text should be enclosed in the appropriate
++      comment syntax for the file format. We also recommend that a
++      file or class name and description of purpose be included on the
++      same "printed page" as the copyright notice for easier
++      identification within third-party archives.
++
++   Copyright [yyyy] [name of copyright owner]
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
+diff --git a/THIRD-PARTY-NOTICES.txt b/THIRD-PARTY-NOTICES.txt
+new file mode 100644
+index 0000000..9876d00
+--- /dev/null
++++ b/THIRD-PARTY-NOTICES.txt
+@@ -0,0 +1,10 @@
++The native DirectWrite glyph renderer in src/NutDesk/Tray/DirectWriteGlyphRenderer.cs
++adapts the Windows tray rendering code in OmniSSHAgent:
++https://github.com/flameshikari/omnisshagent
++internal/tray/directwrite_windows.go
++
++OmniSSHAgent contributors. Licensed under the Apache License, Version 2.0.
++A copy is included in LICENSES/Apache-2.0.txt.
++
++NutDesk is distributed under the GNU General Public License, version 3 or later.
++See LICENSE.txt in the portable distribution, or LICENSE in the source checkout.
+diff --git a/src/NutDesk/ServiceManagement/MainForm.Service.cs b/src/NutDesk/ServiceManagement/MainForm.Service.cs
+new file mode 100644
+index 0000000..0b2a158
+--- /dev/null
++++ b/src/NutDesk/ServiceManagement/MainForm.Service.cs
+@@ -0,0 +1,96 @@
++using System;
++using System.ComponentModel;
++using System.Diagnostics;
++using System.Globalization;
++using System.IO;
++using System.ServiceProcess;
++using System.Threading.Tasks;
++using System.Windows.Forms;
++using NutDesk.Common;
++using NutDesk.ServiceManagement;
++
++namespace NutDesk
++{
++    public partial class MainForm
++    {
++        private ToolStripMenuItem serviceMenu, serviceStatus, serviceInstall, serviceStart, serviceStop, serviceRestart, serviceLogs;
++        private bool serviceOperationPending;
++        private static string ServiceText(string english, string russian) =>
++            CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru" ? russian : english;
++
++        private void BuildServiceMenu()
++        {
++            serviceMenu = new ToolStripMenuItem(ServiceText("NUT service", "Служба NUT"));
++            serviceStatus = new ToolStripMenuItem { Enabled = false };
++            serviceInstall = new ToolStripMenuItem(ServiceText("Install / update service", "Установить / обновить службу"));
++            serviceStart = new ToolStripMenuItem(ServiceText("Start", "Запустить"));
++            serviceStop = new ToolStripMenuItem(ServiceText("Stop", "Остановить"));
++            serviceRestart = new ToolStripMenuItem(ServiceText("Restart", "Перезапустить"));
++            serviceLogs = new ToolStripMenuItem(ServiceText("Open service logs", "Открыть журналы службы"));
++            serviceInstall.Click += async (sender, args) => await RunServiceAction("Install");
++            serviceStart.Click += async (sender, args) => await RunServiceAction("Start");
++            serviceStop.Click += async (sender, args) => await RunServiceAction("Stop");
++            serviceRestart.Click += async (sender, args) => await RunServiceAction("Restart");
++            serviceLogs.Click += (sender, args) =>
++            {
++                var snapshot = NutServiceController.Read();
++                string logs = Path.Combine(snapshot.Root ?? NutServiceController.BundledRoot, "logs");
++                if (Directory.Exists(logs)) Process.Start(new ProcessStartInfo(logs) { UseShellExecute = true });
++                else MessageBox.Show(this, ServiceText("No service logs yet.", "Журналов службы пока нет."), "NutDesk", MessageBoxButtons.OK, MessageBoxIcon.Information);
++            };
++            serviceMenu.DropDownItems.AddRange(new ToolStripItem[] { serviceStatus, new ToolStripSeparator(),
++                serviceStart, serviceStop, serviceRestart, serviceInstall, new ToolStripSeparator(), serviceLogs });
++            Main_Menu.Items.Add(serviceMenu);
++            var timer = new Timer(components) { Interval = 3000 };
++            timer.Tick += (sender, args) => RefreshServiceMenu();
++            timer.Start();
++            RefreshServiceMenu();
++        }
++
++        private void RefreshServiceMenu()
++        {
++            if (serviceMenu == null || IsDisposed || Disposing) return;
++            var snapshot = NutServiceController.Read();
++            string state = !snapshot.Installed ? ServiceText("Not installed", "Не установлена")
++                : snapshot.Status == ServiceControllerStatus.Running ? ServiceText("Running", "Работает")
++                : snapshot.Status == ServiceControllerStatus.Stopped ? ServiceText("Stopped", "Остановлена")
++                : snapshot.Status.HasValue ? ServiceText("Changing state", "Изменение состояния")
++                : ServiceText("Unavailable", "Недоступна");
++            serviceStatus.Text = serviceOperationPending ? ServiceText("Applying change...", "Выполняется действие...") : state;
++            bool available = !serviceOperationPending && snapshot.Error == null && snapshot.Root != null;
++            bool bundled = File.Exists(Path.Combine(NutServiceController.BundledRoot, "scripts", "Control-NutService.ps1"));
++            serviceStart.Enabled = available && bundled && snapshot.Status == ServiceControllerStatus.Stopped;
++            serviceStop.Enabled = available && bundled && snapshot.Status == ServiceControllerStatus.Running;
++            serviceRestart.Enabled = serviceStop.Enabled;
++            serviceInstall.Enabled = !serviceOperationPending && bundled &&
++                File.Exists(Path.Combine(NutServiceController.BundledRoot, "NutService.exe"));
++            serviceLogs.Enabled = Directory.Exists(Path.Combine(snapshot.Root ?? NutServiceController.BundledRoot, "logs"));
++        }
++
++        private async Task RunServiceAction(string action)
++        {
++            if (serviceOperationPending) return;
++            var snapshot = NutServiceController.Read();
++            string root = action == "Install" ? NutServiceController.BundledRoot : snapshot.Root;
++            serviceOperationPending = true;
++            RefreshServiceMenu();
++            try
++            {
++                await NutServiceController.RunAsync(action, root);
++                LogFile.LogTracing("NUT service action completed: " + action, LogLvl.LOG_NOTICE, this);
++            }
++            catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
++            {
++                LogFile.LogTracing("NUT service action cancelled by user.", LogLvl.LOG_NOTICE, this);
++            }
++            catch (Exception ex)
++            {
++                LogFile.LogException(ex, this);
++                if (!IsDisposed && !Disposing)
++                    MessageBox.Show(this, ServiceText("Could not change the NUT service state. Open the service logs for details.",
++                        "Не удалось изменить состояние службы NUT. Подробности — в журналах службы."), "NutDesk", MessageBoxButtons.OK, MessageBoxIcon.Error);
++            }
++            finally { serviceOperationPending = false; RefreshServiceMenu(); }
++        }
++    }
++}
+diff --git a/src/NutDesk/ServiceManagement/NutServiceController.cs b/src/NutDesk/ServiceManagement/NutServiceController.cs
+new file mode 100644
+index 0000000..3cc6e08
+--- /dev/null
++++ b/src/NutDesk/ServiceManagement/NutServiceController.cs
+@@ -0,0 +1,93 @@
++using System;
++using System.ComponentModel;
++using System.Diagnostics;
++using System.IO;
++using System.ServiceProcess;
++using System.Threading.Tasks;
++using Microsoft.Win32;
++
++namespace NutDesk.ServiceManagement
++{
++    internal sealed class ServiceSnapshot
++    {
++        internal bool Installed;
++        internal ServiceControllerStatus? Status;
++        internal string Root;
++        internal string Error;
++    }
++
++    internal static class NutServiceController
++    {
++        internal const string ServiceName = "NutService";
++        internal static string BundledRoot => Path.Combine(Path.GetDirectoryName(typeof(NutServiceController).Assembly.Location), "service");
++
++        internal static string RootFromImagePath(string imagePath)
++        {
++            if (string.IsNullOrWhiteSpace(imagePath)) return null;
++            string expanded = Environment.ExpandEnvironmentVariables(imagePath.Trim());
++            string executable;
++            if (expanded.StartsWith("\"", StringComparison.Ordinal))
++            {
++                int end = expanded.IndexOf('"', 1);
++                if (end < 0) return null;
++                executable = expanded.Substring(1, end - 1);
++            }
++            else
++            {
++                int end = expanded.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
++                if (end < 0) return null;
++                executable = expanded.Substring(0, end + 4);
++            }
++            if (!Path.IsPathRooted(executable) ||
++                !string.Equals(Path.GetFileName(executable), "NutService.exe", StringComparison.OrdinalIgnoreCase)) return null;
++            return Path.GetDirectoryName(executable);
++        }
++
++        internal static ServiceSnapshot Read()
++        {
++            var snapshot = new ServiceSnapshot();
++            try
++            {
++                using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\NutService"))
++                {
++                    if (key == null) return snapshot;
++                    snapshot.Installed = true;
++                    snapshot.Root = RootFromImagePath(key.GetValue("ImagePath") as string);
++                }
++                using (var controller = new ServiceController(ServiceName)) snapshot.Status = controller.Status;
++            }
++            catch (Exception ex) when (ex is InvalidOperationException || ex is Win32Exception || ex is UnauthorizedAccessException)
++            {
++                snapshot.Error = ex.Message;
++            }
++            return snapshot;
++        }
++
++        internal static Task RunAsync(string action, string root)
++        {
++            string script = Path.Combine(BundledRoot, "scripts", "Control-NutService.ps1");
++            if (!File.Exists(script)) throw new FileNotFoundException("Bundled NUT service management script is missing.", script);
++            if (action != "Install" && action != "Start" && action != "Stop" && action != "Restart")
++                throw new ArgumentOutOfRangeException(nameof(action));
++            if (string.IsNullOrWhiteSpace(root) || root.IndexOf('"') >= 0) throw new ArgumentException("Invalid service directory.", nameof(root));
++            return Task.Run(() =>
++            {
++                var info = new ProcessStartInfo
++                {
++                    FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe"),
++                    Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script + "\" -Action " + action + " -Root \"" + root + "\"",
++                    UseShellExecute = true,
++                    Verb = "runas",
++                    WindowStyle = ProcessWindowStyle.Hidden,
++                    WorkingDirectory = BundledRoot
++                };
++                using (var process = Process.Start(info))
++                {
++                    if (process == null) throw new InvalidOperationException("Service management did not start.");
++                    process.WaitForExit();
++                    if (process.ExitCode != 0) throw new InvalidOperationException("Service operation failed (" + process.ExitCode + "). See the service management log.");
++                }
++            });
++        }
++    }
++}
+diff --git a/src/NutDesk/Tray/DirectWriteGlyphRenderer.cs b/src/NutDesk/Tray/DirectWriteGlyphRenderer.cs
+new file mode 100644
+index 0000000..3365376
+--- /dev/null
++++ b/src/NutDesk/Tray/DirectWriteGlyphRenderer.cs
+@@ -0,0 +1,228 @@
++// Native rendering adapted from OmniSSHAgent internal/tray/directwrite_windows.go (Apache-2.0).
++// https://github.com/flameshikari/omnisshagent ; see LICENSES/Apache-2.0.txt.
++using System;
++using System.Collections.Generic;
++using System.ComponentModel;
++using System.Runtime.InteropServices;
++using System.Text;
++
++namespace NutDesk.Tray
++{
++    /// <summary>DirectWrite grayscale rasterization with the taskbar monitor's native gamma and contrast.</summary>
++    internal sealed class DirectWriteGlyphRenderer : IDisposable
++    {
++        private readonly string[] families;
++        private readonly List<IntPtr> faces = new List<IntPtr>();
++        private IntPtr factory, interop, parameters;
++        private bool initialized, unavailable;
++
++        internal DirectWriteGlyphRenderer(string[] families) { this.families = families; }
++
++        internal byte[] Render(int codepoint, int width, int height, bool dark, bool fit = true)
++        {
++            if (unavailable) return null;
++            try
++            {
++                Initialize();
++                foreach (IntPtr face in faces)
++                {
++                    uint point = (uint)codepoint;
++                    ushort glyph;
++                    Check(Method<GetGlyphIndices>(face, 11)(face, ref point, 1, out glyph));
++                    if (glyph == 0) continue;
++                    byte[] pixels = Rasterize(face, glyph, width, height, dark, fit);
++                    if (pixels != null) return pixels;
++                }
++            }
++            catch (COMException) { }
++            catch (Win32Exception) { }
++            return null;
++        }
++
++        private void Initialize()
++        {
++            if (initialized) return;
++            initialized = true;
++            try
++            {
++                Guid iid = new Guid("b859ee5a-d838-4b5b-a2e8-1adc7d93db48");
++                Check(DWriteCreateFactory(0, ref iid, out factory));
++                Check(Method<GetInterface>(factory, 17)(factory, out interop));
++                IntPtr monitor = MonitorFromWindow(FindWindow("Shell_TrayWnd", null), 1);
++                Check(Method<GetMonitorParameters>(factory, 11)(factory, monitor, out parameters));
++                foreach (string family in families)
++                {
++                    IntPtr font = CreateFont(-16, 0, 0, 0, 400, 0, 0, 0, 1, 7, 0, 4, 0, family);
++                    if (font == IntPtr.Zero) continue;
++                    try
++                    {
++                        IntPtr dc = CreateCompatibleDC(IntPtr.Zero);
++                        if (dc == IntPtr.Zero) continue;
++                        try
++                        {
++                            IntPtr previous = SelectObject(dc, font);
++                            try
++                            {
++                                var actual = new StringBuilder(64);
++                                GetTextFace(dc, actual.Capacity, actual);
++                                if (!string.Equals(actual.ToString(), family, StringComparison.OrdinalIgnoreCase)) continue;
++                                IntPtr face;
++                                Check(Method<CreateFontFace>(interop, 6)(interop, dc, out face));
++                                faces.Add(face);
++                            }
++                            finally { SelectObject(dc, previous); }
++                        }
++                        finally { DeleteDC(dc); }
++                    }
++                    finally { DeleteObject(font); }
++                }
++            }
++            catch
++            {
++                unavailable = true;
++                Dispose();
++                throw;
++            }
++        }
++
++        private byte[] Rasterize(IntPtr face, ushort glyph, int width, int height, bool dark, bool fit)
++        {
++            int canvasWidth = width * 3, canvasHeight = height * 3;
++            IntPtr target = IntPtr.Zero, grayscale = IntPtr.Zero;
++            try
++            {
++                Check(Method<CreateBitmapTarget>(interop, 7)(interop, IntPtr.Zero, (uint)canvasWidth, (uint)canvasHeight, out target));
++                Guid iid = new Guid("791e8298-3ef3-4230-9880-c9bdecc42064");
++                Check(Marshal.QueryInterface(target, ref iid, out grayscale));
++                Check(Method<SetAntialias>(grayscale, 12)(grayscale, 1));
++                var matrix = new Matrix { XX = 1, YY = 1, DX = width, DY = height * 2 };
++                Check(Method<SetTransform>(target, 8)(target, ref matrix));
++                IntPtr dc = Method<GetMemoryDC>(target, 4)(target);
++                if (dc == IntPtr.Zero) return null;
++                int firstEm = fit ? Math.Max(width, height) * 2 : Math.Min(width, height);
++                int lastEm = fit ? 6 : firstEm;
++                for (int em = firstEm; em >= lastEm; em--)
++                {
++                    var rect = new NativeRect { Right = canvasWidth, Bottom = canvasHeight };
++                    FillRect(dc, ref rect, GetStockObject(dark ? 4 : 0));
++                    // Marshal the single glyph and advance explicitly so x86/x64/ARM64 use their native ABI.
++                    IntPtr index = Marshal.AllocHGlobal(2), advance = Marshal.AllocHGlobal(4);
++                    try
++                    {
++                        Marshal.WriteInt16(index, (short)glyph);
++                        Marshal.Copy(new[] { (float)em }, 0, advance, 1);
++                        var run = new GlyphRun { Face = face, EmSize = em, Count = 1, Indices = index, Advances = advance };
++                        NativeRect painted;
++                        Check(Method<DrawGlyph>(target, 3)(target, 0, 0, 0, ref run, parameters,
++                            dark ? 0xFFFFFFu : 0u, out painted));
++                    }
++                    finally { Marshal.FreeHGlobal(index); Marshal.FreeHGlobal(advance); }
++                    GdiFlush();
++                    IntPtr bitmap = GetCurrentObject(dc, 7);
++                    DibSection section;
++                    if (GetObject(bitmap, Marshal.SizeOf(typeof(DibSection)), out section) != Marshal.SizeOf(typeof(DibSection)) ||
++                        section.Bitmap.Bits == IntPtr.Zero || section.Bitmap.BitsPixel != 32 ||
++                        section.Bitmap.WidthBytes < canvasWidth * 4 || section.Bitmap.Height != canvasHeight) return null;
++                    var data = new byte[section.Bitmap.WidthBytes * canvasHeight];
++                    Marshal.Copy(section.Bitmap.Bits, data, 0, data.Length);
++                    // DirectWrite exposes a top-down DIB, regardless of the native header's sign.
++                    int left = canvasWidth, top = canvasHeight, right = 0, bottom = 0;
++                    for (int y = 0; y < canvasHeight; y++)
++                        for (int x = 0; x < canvasWidth; x++)
++                        {
++                            byte coverage = data[y * section.Bitmap.WidthBytes + x * 4];
++                            if ((dark ? coverage : 255 - coverage) == 0) continue;
++                            left = Math.Min(left, x); top = Math.Min(top, y);
++                            right = Math.Max(right, x + 1); bottom = Math.Max(bottom, y + 1);
++                        }
++                    if (right <= left || bottom <= top) return null;
++                    // Match OmniSSHAgent: grid fitting can add up to two edge pixels beyond the em square.
++                    // Center the native raster in its slot; never resize that raster after DirectWrite draws it.
++                    int allowance = fit ? 0 : 2;
++                    if (right - left > width + allowance || bottom - top > height + allowance) continue;
++                    int offsetX = (width - (right - left)) / 2, offsetY = (height - (bottom - top)) / 2;
++                    var pixels = new byte[width * height * 4];
++                    for (int y = 0; y < height; y++)
++                        for (int x = 0; x < width; x++)
++                        {
++                            int sourceX = left + x - offsetX, sourceY = top + y - offsetY;
++                            if (sourceX < 0 || sourceY < 0 || sourceX >= canvasWidth || sourceY >= canvasHeight) continue;
++                            byte value = data[sourceY * section.Bitmap.WidthBytes + sourceX * 4];
++                            byte alpha = dark ? value : (byte)(255 - value);
++                            int destination = (y * width + x) * 4;
++                            pixels[destination + 3] = alpha;
++                            if (dark) pixels[destination] = pixels[destination + 1] = pixels[destination + 2] = alpha;
++                        }
++                    return pixels;
++                }
++                return null;
++            }
++            finally { Release(ref grayscale); Release(ref target); }
++        }
++
++        ~DirectWriteGlyphRenderer() { Dispose(); }
++
++        public void Dispose()
++        {
++            foreach (IntPtr face in faces) Marshal.Release(face);
++            faces.Clear();
++            Release(ref parameters); Release(ref interop); Release(ref factory);
++            GC.SuppressFinalize(this);
++        }
++
++        private static void Release(ref IntPtr pointer)
++        {
++            if (pointer != IntPtr.Zero) { Marshal.Release(pointer); pointer = IntPtr.Zero; }
++        }
++        private static void Check(int result) { Marshal.ThrowExceptionForHR(result); }
++        private static T Method<T>(IntPtr instance, int slot) where T : class
++        {
++            IntPtr table = Marshal.ReadIntPtr(instance);
++            return (T)(object)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(table, slot * IntPtr.Size), typeof(T));
++        }
++        [StructLayout(LayoutKind.Sequential)] private struct NativeRect { internal int Left, Top, Right, Bottom; }
++        [StructLayout(LayoutKind.Sequential)] private struct Matrix { internal float XX, XY, YX, YY, DX, DY; }
++        [StructLayout(LayoutKind.Sequential)] private struct GlyphRun
++        {
++            internal IntPtr Face; internal float EmSize; internal uint Count;
++            internal IntPtr Indices, Advances, Offsets; internal int Sideways; internal uint Bidi;
++        }
++        [StructLayout(LayoutKind.Sequential)] private struct NativeBitmap
++        {
++            internal int Type, Width, Height, WidthBytes; internal ushort Planes, BitsPixel; internal IntPtr Bits;
++        }
++        [StructLayout(LayoutKind.Sequential)] private struct BitmapInfo
++        {
++            internal uint Size; internal int Width, Height; internal ushort Planes, BitCount;
++            internal uint Compression, SizeImage; internal int XPels, YPels; internal uint Used, Important;
++        }
++        [StructLayout(LayoutKind.Sequential)] private struct DibSection
++        {
++            internal NativeBitmap Bitmap; internal BitmapInfo Info; internal uint Red, Green, Blue;
++            internal IntPtr Section; internal uint Offset;
++        }
++        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetInterface(IntPtr self, out IntPtr result);
++        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetMonitorParameters(IntPtr self, IntPtr monitor, out IntPtr result);
++        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CreateFontFace(IntPtr self, IntPtr dc, out IntPtr face);
++        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetGlyphIndices(IntPtr self, ref uint point, uint count, out ushort index);
++        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int CreateBitmapTarget(IntPtr self, IntPtr dc, uint width, uint height, out IntPtr target);
++        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int SetAntialias(IntPtr self, int mode);
++        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int SetTransform(IntPtr self, ref Matrix transform);
++        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate IntPtr GetMemoryDC(IntPtr self);
++        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int DrawGlyph(IntPtr self, float x, float y, int measuringMode, ref GlyphRun run, IntPtr parameters, uint color, out NativeRect bounds);
++        [DllImport("dwrite.dll")] private static extern int DWriteCreateFactory(int type, ref Guid iid, out IntPtr factory);
++        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindow(string name, string title);
++        [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
++        [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr CreateFont(int height, int width, int escapement, int orientation, int weight, uint italic, uint underline, uint strikeout, uint charset, uint precision, uint clip, uint quality, uint pitch, string face);
++        [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr dc);
++        [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr dc);
++        [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr handle);
++        [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr dc, IntPtr handle);
++        [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] private static extern int GetTextFace(IntPtr dc, int count, StringBuilder name);
++        [DllImport("gdi32.dll")] private static extern IntPtr GetStockObject(int id);
++        [DllImport("gdi32.dll")] private static extern IntPtr GetCurrentObject(IntPtr dc, uint type);
++        [DllImport("gdi32.dll", EntryPoint = "GetObjectW")] private static extern int GetObject(IntPtr handle, int size, out DibSection bitmap);
++        [DllImport("gdi32.dll")] private static extern bool GdiFlush();
++        [DllImport("user32.dll")] private static extern int FillRect(IntPtr dc, ref NativeRect rect, IntPtr brush);
++    }
++}
+diff --git a/src/NutDesk/Tray/SystemBatteryIcons.cs b/src/NutDesk/Tray/SystemBatteryIcons.cs
+new file mode 100644
+index 0000000..ce27bfb
+--- /dev/null
++++ b/src/NutDesk/Tray/SystemBatteryIcons.cs
+@@ -0,0 +1,163 @@
++using System;
++using System.Collections.Generic;
++using System.ComponentModel;
++using Icon = System.Drawing.Icon;
++using System.Linq;
++using System.Runtime.InteropServices;
++using NutDesk.Common;
++using Size = System.Drawing.Size;
++
++namespace NutDesk.Tray
++{
++    /// <summary>
++    /// Renders the installed Segoe battery glyphs at the taskbar's pixel size. Like OmniSSHAgent's tray renderer,
++    /// uses grayscale text coverage, premultiplied BGRA, a top-down DIB and an explicit monochrome icon mask.
++    /// No system artwork or fonts are copied into the application.
++    /// </summary>
++    internal sealed class SystemBatteryIcons : Component
++    {
++        private readonly Dictionary<string, Icon> icons = new Dictionary<string, Icon>();
++        private readonly DirectWriteGlyphRenderer renderer;
++        private bool disposed;
++
++        internal SystemBatteryIcons(IContainer container) : this(new[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" })
++        {
++            container.Add(this);
++        }
++
++        internal SystemBatteryIcons(string fontFamily) : this(new[] { fontFamily }) { }
++
++        private SystemBatteryIcons(IEnumerable<string> families)
++        {
++            renderer = new DirectWriteGlyphRenderer(families.ToArray());
++        }
++
++        internal static Size GetTraySize()
++        {
++            try
++            {
++                IntPtr taskbar = FindWindow("Shell_TrayWnd", null);
++                uint dpi = taskbar == IntPtr.Zero ? 0 : GetDpiForWindow(taskbar);
++                if (dpi != 0)
++                {
++                    int width = GetSystemMetricsForDpi(49, dpi), height = GetSystemMetricsForDpi(50, dpi);
++                    if (width > 0 && height > 0) return new Size(width, height);
++                }
++            }
++            catch (EntryPointNotFoundException) { } // Windows 10 before the per-window DPI APIs.
++            return System.Windows.Forms.SystemInformation.SmallIconSize;
++        }
++
++        internal Icon TryGetIcon(AppIconIdx status, Size size)
++        {
++            if (disposed) throw new ObjectDisposedException(nameof(SystemBatteryIcons));
++            if (size.Width <= 0 || size.Height <= 0 || size.Width > 256 || size.Height > 256)
++                throw new ArgumentOutOfRangeException(nameof(size));
++            int glyph = GetCodepoint(status);
++            bool dark = (status & AppIconIdx.WIN_DARK) != 0;
++            string key = glyph + ":" + dark + ":" + size.Width + "x" + size.Height;
++            Icon icon;
++            if (icons.TryGetValue(key, out icon)) return icon;
++            byte[] pixels = RenderPixels(glyph, size, dark);
++            if (pixels == null) return null;
++            IntPtr handle = CreateNativeIcon(pixels, size);
++            try
++            {
++                using (var borrowed = Icon.FromHandle(handle)) icon = (Icon)borrowed.Clone();
++            }
++            finally { DestroyIcon(handle); }
++            icons.Add(key, icon);
++            return icon;
++        }
++
++        private static int GetCodepoint(AppIconIdx status)
++        {
++            // Symbol codepoints are documented by Microsoft for Segoe Fluent Icons and Segoe MDL2 Assets.
++            if ((status & AppIconIdx.IDX_ICO_RETRY) != 0) return 0xEBA0; // MobBattery0 while reconnecting.
++            if ((status & AppIconIdx.IDX_ICO_OFFLINE) != 0) return 0xEC02; // MobBatteryUnknown.
++            bool mains = (status & AppIconIdx.IDX_OL) != 0;
++            int level = (status & AppIconIdx.IDX_BATT_0) != 0 ? 0
++                : (status & AppIconIdx.IDX_BATT_25) != 0 ? 3
++                : (status & AppIconIdx.IDX_BATT_50) != 0 ? 5
++                : (status & AppIconIdx.IDX_BATT_75) != 0 ? 8
++                : (status & AppIconIdx.IDX_BATT_100) != 0 ? 10 : mains ? 10 : 5;
++            // MobBattery glyphs are drawn for the system tray's native pixel size. The older Battery glyphs
++            // have a much smaller body and become soft when enlarged to the same visible width.
++            return (mains ? 0xEBAB : 0xEBA0) + level;
++        }
++
++        private byte[] RenderPixels(int glyph, Size size, bool dark)
++        {
++            // Fluent glyphs use their native em size. Some MDL2 glyphs need a smaller integer em to fit.
++            return renderer.Render(glyph, size.Width, size.Height, dark, false) ??
++                renderer.Render(glyph, size.Width, size.Height, dark, true);
++        }
++
++        private static IntPtr CreateNativeIcon(byte[] pixels, Size size)
++        {
++            var header = new BitmapInfo { Size = (uint)Marshal.SizeOf(typeof(BitmapInfo)), Width = size.Width,
++                Height = -size.Height, Planes = 1, BitCount = 32 };
++            IntPtr bits;
++            IntPtr color = CreateDIBSection(IntPtr.Zero, ref header, 0, out bits, IntPtr.Zero, 0);
++            if (color == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
++            try
++            {
++                Marshal.Copy(pixels, 0, bits, pixels.Length);
++                // A zero AND mask lets the shell use the 32-bit alpha channel rather than an inferred GDI+ mask.
++                byte[] maskPixels = new byte[((size.Width + 15) / 16) * 2 * size.Height];
++                IntPtr mask = CreateBitmap(size.Width, size.Height, 1, 1, maskPixels);
++                if (mask == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
++                try
++                {
++                    var info = new IconInfo { IsIcon = true, Mask = mask, Color = color };
++                    IntPtr icon = CreateIconIndirect(ref info);
++                    if (icon == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
++                    return icon;
++                }
++                finally { DeleteObject(mask); }
++            }
++            finally { DeleteObject(color); }
++        }
++
++        protected override void Dispose(bool disposing)
++        {
++            if (!disposed)
++            {
++                if (disposing)
++                {
++                    foreach (var icon in icons.Values) icon.Dispose();
++                    icons.Clear();
++                    renderer.Dispose();
++                }
++                disposed = true;
++            }
++            base.Dispose(disposing);
++        }
++
++        [StructLayout(LayoutKind.Sequential)]
++        private struct BitmapInfo
++        {
++            internal uint Size;
++            internal int Width, Height;
++            internal ushort Planes, BitCount;
++            internal uint Compression, SizeImage;
++            internal int XPelsPerMeter, YPelsPerMeter;
++            internal uint ClrUsed, ClrImportant;
++        }
++        [StructLayout(LayoutKind.Sequential)]
++        private struct IconInfo
++        {
++            [MarshalAs(UnmanagedType.Bool)] internal bool IsIcon;
++            internal uint HotspotX, HotspotY;
++            internal IntPtr Mask, Color;
++        }
++        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindow(string name, string title);
++        [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
++        [DllImport("user32.dll")] private static extern int GetSystemMetricsForDpi(int index, uint dpi);
++        [DllImport("gdi32.dll", SetLastError = true)] private static extern IntPtr CreateDIBSection(IntPtr dc, ref BitmapInfo info, uint usage, out IntPtr bits, IntPtr section, uint offset);
++        [DllImport("gdi32.dll", SetLastError = true)] private static extern IntPtr CreateBitmap(int width, int height, uint planes, uint bitsPerPixel, byte[] bits);
++        [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr CreateIconIndirect(ref IconInfo info);
++        [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr handle);
++        [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr handle);
++    }
++}
+diff --git a/tools/tests/SystemBatteryIconsTests.cs b/tools/tests/SystemBatteryIconsTests.cs
+new file mode 100644
+index 0000000..08bd978
+--- /dev/null
++++ b/tools/tests/SystemBatteryIconsTests.cs
+@@ -0,0 +1,185 @@
++using System;
++using System.Collections.Generic;
++using System.Diagnostics;
++using System.Drawing;
++using System.Reflection;
++using System.Runtime.InteropServices;
++
++public static class SystemBatteryIconsTests
++{
++    private static Type providerType;
++    private static Type statusType;
++    private static MethodInfo getIcon;
++    private static ConstructorInfo constructor;
++    private const BindingFlags Internal = BindingFlags.Instance | BindingFlags.NonPublic;
++
++    private static object Provider(string file) { return constructor.Invoke(new object[] { file }); }
++    private static Icon IconFor(object provider, int status, int pixels)
++    {
++        return (Icon)getIcon.Invoke(provider, new object[] { Enum.ToObject(statusType, status), new Size(pixels, pixels) });
++    }
++    private static void Require(bool condition, string message) { if (!condition) throw new Exception(message); }
++    private static int Ink(Icon icon)
++    {
++        int ink = 0;
++        using (var bitmap = icon.ToBitmap())
++            for (int y = 0; y < bitmap.Height; y++)
++                for (int x = 0; x < bitmap.Width; x++)
++                    if (bitmap.GetPixel(x, y).A > 100) ink++;
++        return ink;
++    }
++    private static Rectangle InkBounds(Icon icon)
++    {
++        int left = icon.Width, top = icon.Height, right = 0, bottom = 0;
++        using (var bitmap = icon.ToBitmap())
++            for (int y = 0; y < bitmap.Height; y++)
++                for (int x = 0; x < bitmap.Width; x++)
++                    if (bitmap.GetPixel(x, y).A > 16)
++                    {
++                        left = Math.Min(left, x); top = Math.Min(top, y);
++                        right = Math.Max(right, x + 1); bottom = Math.Max(bottom, y + 1);
++                    }
++        return Rectangle.FromLTRB(left, top, right, bottom);
++    }
++
++    private static int Brightness(Icon icon)
++    {
++        int total = 0, count = 0;
++        using (var bitmap = icon.ToBitmap())
++            for (int y = 0; y < bitmap.Height; y++)
++                for (int x = 0; x < bitmap.Width; x++)
++                {
++                    var pixel = bitmap.GetPixel(x, y);
++                    if (pixel.A > 200) { total += pixel.R + pixel.G + pixel.B; count++; }
++                }
++        return total / Math.Max(1, count);
++    }
++    [DllImport("user32.dll")] private static extern int GetGuiResources(IntPtr process, int flag);
++
++    public static void Run(string assemblyFile, string previewFile)
++    {
++        var app = Assembly.LoadFrom(assemblyFile);
++        var common = Assembly.LoadFrom(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(assemblyFile), "NutDesk.Common.dll"));
++        providerType = app.GetType("NutDesk.Tray.SystemBatteryIcons", true);
++        statusType = common.GetType("NutDesk.Common.AppIconIdx", true);
++        constructor = providerType.GetConstructor(Internal, null, new[] { typeof(string) }, null);
++        getIcon = providerType.GetMethod("TryGetIcon", Internal);
++        // Exercise the same native DirectWrite glyph path as OmniSSHAgent, including its E192 key glyph.
++        var nativeType = app.GetType("NutDesk.Tray.DirectWriteGlyphRenderer", true);
++        var nativeConstructor = nativeType.GetConstructor(Internal, null, new[] { typeof(string[]) }, null);
++        var render = nativeType.GetMethod("Render", Internal);
++        using (var renderer = (IDisposable)nativeConstructor.Invoke(new object[] { new[] { "Segoe Fluent Icons" } }))
++            foreach (int pixels in new[] { 16, 20, 24, 32, 40, 48 })
++                foreach (bool dark in new[] { false, true })
++                {
++                    var data = (byte[])render.Invoke(renderer, new object[] { 0xE192, pixels, pixels, dark, false });
++                    Require(data != null && data.Length == pixels * pixels * 4, "Native DirectWrite key glyph failed.");
++                    bool visible = false, transparent = false;
++                    for (int i = 0; i < data.Length; i += 4)
++                    {
++                        visible |= data[i + 3] != 0;
++                        transparent |= data[i + 3] == 0;
++                        byte expected = dark ? data[i + 3] : (byte)0;
++                        Require(data[i] == expected && data[i + 1] == expected && data[i + 2] == expected,
++                            "Native glyph has invalid premultiplication or colored antialiasing fringes.");
++                    }
++                    Require(visible && transparent, "Native DirectWrite alpha mask is unusable.");
++                }
++        string resources = "Segoe Fluent Icons";
++        int[] levels = { 1, 2, 4, 8, 16 };
++        using (var missing = (IDisposable)Provider(resources + ".not-present"))
++            Require(IconFor(missing, 16 | 32, 16) == null, "Missing system resource must allow the embedded fallback.");
++
++        using (var provider = (IDisposable)Provider(resources))
++        using (var preview = new Bitmap(600, 240))
++        using (var graphics = Graphics.FromImage(preview))
++        using (var font = new Font("Segoe UI", 9))
++        {
++            graphics.Clear(Color.White);
++            for (int dark = 0; dark < 2; dark++)
++            {
++                int row = dark * 120;
++                graphics.FillRectangle(dark == 1 ? Brushes.DimGray : Brushes.WhiteSmoke, 0, row, 600, 120);
++                for (int mains = 0; mains < 2; mains++)
++                {
++                    int previousInk = -1;
++                    for (int level = 0; level < levels.Length; level++)
++                    {
++                        int state = levels[level] | (mains == 1 ? 32 : 0) | (dark == 1 ? 64 : 0);
++                        foreach (int pixels in new[] { 16, 20, 24, 32, 48 })
++                        {
++                            var icon = IconFor(provider, state, pixels);
++                            Require(icon != null && icon.Size == new Size(pixels, pixels), "Missing or wrongly sized system icon.");
++                            Require(Object.ReferenceEquals(icon, IconFor(provider, state, pixels)), "Icon cache did not reuse the handle.");
++                            int ink = Ink(icon);
++                            Require(ink > 0 && ink < pixels * pixels, "Glyph is empty or lost its transparency.");
++                            var bounds = InkBounds(icon);
++                            Require(bounds.Width >= pixels - 2,
++                                "Battery glyph leaves excessive horizontal padding: " + bounds.Width + "px in a " + pixels + "px icon.");
++                        }
++                        var shown = IconFor(provider, state, 24);
++                        int filled = Ink(shown);
++                        Require(filled > previousInk, "Increasing charge must increase the battery fill.");
++                        previousInk = filled;
++                        graphics.DrawIcon(shown, level * 70 + 12, row + mains * 55 + 5);
++                        graphics.DrawString((level * 25) + "%" + (mains == 1 ? " AC" : ""), font,
++                            dark == 1 ? Brushes.White : Brushes.Black, level * 70 + 5, row + mains * 55 + 31);
++                    }
++                }
++                var offline = IconFor(provider, 128 | (dark == 1 ? 64 : 0), 24);
++                var retry = IconFor(provider, 256 | (dark == 1 ? 64 : 0), 24);
++                Require(Object.ReferenceEquals(offline, IconFor(provider, 128 | 16 | 32 | (dark == 1 ? 64 : 0), 24)),
++                    "Offline state must override a previous full charge.");
++                Require(!Object.ReferenceEquals(offline, retry), "Offline and reconnecting need distinct glyphs.");
++                graphics.DrawIcon(offline, 400, row + 5);
++                graphics.DrawIcon(retry, 400, row + 60);
++                graphics.DrawString("Offline", font, dark == 1 ? Brushes.White : Brushes.Black, 435, row + 8);
++                graphics.DrawString("Reconnecting", font, dark == 1 ? Brushes.White : Brushes.Black, 435, row + 63);
++            }
++            Require(Brightness(IconFor(provider, 16 | 64, 24)) > Brightness(IconFor(provider, 16, 24)) + 300,
++                "Light and dark taskbars must use contrasting glyphs.");
++            Console.WriteLine("16px tray battery ink: " + InkBounds(IconFor(provider, 16 | 32 | 64, 16)));
++            preview.Save(previewFile, System.Drawing.Imaging.ImageFormat.Png);
++        }
++
++        // Full-size Windows Fluent battery glyphs must be used at their native em size.
++        var codepoint = providerType.GetMethod("GetCodepoint", BindingFlags.Static | BindingFlags.NonPublic);
++        Require((int)codepoint.Invoke(null, new object[] { Enum.ToObject(statusType, 16 | 32) }) == 0xEBB5,
++            "Full mains charge must use MobBatteryCharging10.");
++        Require((int)codepoint.Invoke(null, new object[] { Enum.ToObject(statusType, 16) }) == 0xEBAA,
++            "Full battery charge must use MobBattery10.");
++        using (var legacy = (IDisposable)Provider("Segoe MDL2 Assets"))
++            Require(IconFor(legacy, 16 | 32, 16) != null, "The Windows 10 symbol font fallback failed.");
++
++        GC.Collect(); GC.WaitForPendingFinalizers();
++        var process = Process.GetCurrentProcess();
++        int beforeGdi = GetGuiResources(process.Handle, 0), beforeUser = GetGuiResources(process.Handle, 1);
++        for (int cycle = 0; cycle < 30; cycle++)
++            using (var provider = (IDisposable)Provider(resources))
++                foreach (int dark in new[] { 0, 64 })
++                    foreach (int mains in new[] { 0, 32 })
++                        foreach (int level in levels)
++                            Require(IconFor(provider, dark | mains | level, 16) != null, "Repeated icon loading failed.");
++        GC.Collect(); GC.WaitForPendingFinalizers();
++        int gdiDelta = GetGuiResources(process.Handle, 0) - beforeGdi, userDelta = GetGuiResources(process.Handle, 1) - beforeUser;
++        Require(gdiDelta <= 4 && userDelta <= 4, "Native handle leak: GDI=" + gdiDelta + ", USER=" + userDelta);
++
++        // Exercise the real tray integration without showing the form or connecting to a UPS.
++        using (var form = (System.Windows.Forms.Form)Activator.CreateInstance(app.GetType("NutDesk.MainForm", true)))
++        {
++            var method = form.GetType().GetMethod("GetTrayIcon", Internal);
++            var icon = (Icon)method.Invoke(form, new object[] { 16 | 32 | 64 });
++            Require(icon != null && icon.Width == ((Size)providerType.GetMethod("GetTraySize", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, null)).Width,
++                "MainForm did not select a system tray icon.");
++            var theme = form.GetType().GetField("WinDarkMode", Internal);
++            theme.SetValue(form, false);
++            var light = (Icon)method.Invoke(form, new object[] { 16 | 32 | 64 });
++            theme.SetValue(form, true);
++            var dark = (Icon)method.Invoke(form, new object[] { 16 | 32 });
++            Require(Brightness(dark) > Brightness(light) + 300,
++                "Tray must follow the Windows taskbar theme independently of the application's icon flags.");
++        }
++        Console.WriteLine("PASS: native DirectWrite and OmniSSHAgent key glyph; premultiplied grayscale; installed Windows symbol glyphs; charge and mains states; themes; 16-48px DPI; transparency; cache; unavailable-resource fallback; full-charge mapping; Windows 10 font fallback; disposal; MainForm integration.");
++        Console.WriteLine("Native handle delta after 600 icons: GDI=" + gdiDelta + ", USER=" + userDelta);
++    }
++}
+diff --git a/tools/tests/Test-SystemBatteryIcons.ps1 b/tools/tests/Test-SystemBatteryIcons.ps1
+new file mode 100644
+index 0000000..7e3ffa2
+--- /dev/null
++++ b/tools/tests/Test-SystemBatteryIcons.ps1
+@@ -0,0 +1,9 @@
++param(
++    [Parameter(Mandatory)][string]$BuildDirectory,
++    [string]$PreviewFile = (Join-Path $env:TEMP 'NutDesk-system-battery-icons.png')
++)
++$ErrorActionPreference = 'Stop'
++Add-Type -AssemblyName System.Drawing,System.Windows.Forms
++Add-Type -Path (Join-Path $PSScriptRoot 'SystemBatteryIconsTests.cs') -ReferencedAssemblies System.Drawing,System.Windows.Forms
++[SystemBatteryIconsTests]::Run((Join-Path $BuildDirectory 'NutDesk.exe'), $PreviewFile)
++Write-Output "Preview: $PreviewFile"

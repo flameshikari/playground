@@ -1,0 +1,7 @@
+# Real credentials are generated on installation or copied from the existing service.
+[winnut]
+    password = REPLACE_WITH_A_RANDOM_PASSWORD
+    upsmon secondary
+
+[homeassistant]
+    password = REPLACE_WITH_ANOTHER_RANDOM_PASSWORD

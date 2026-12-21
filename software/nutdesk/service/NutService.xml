@@ -1,0 +1,22 @@
+<service>
+  <id>NutService</id>
+  <name>NUT UPS Server</name>
+  <description>NUT server and UPS USB recovery for a Richcomm UPS.</description>
+  <executable>%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe</executable>
+  <startarguments>-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%BASE%\scripts\Run-NutService.ps1" -Root "%BASE%"</startarguments>
+  <stopexecutable>%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe</stopexecutable>
+  <stoparguments>-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%BASE%\scripts\Stop-NutServer.ps1" -Root "%BASE%" -BackendOnly</stoparguments>
+  <workingdirectory>%BASE%</workingdirectory>
+  <startmode>Automatic</startmode>
+  <delayedAutoStart/>
+  <stoptimeout>45sec</stoptimeout>
+  <onfailure action="restart" delay="10sec"/>
+  <onfailure action="restart" delay="30sec"/>
+  <onfailure action="restart" delay="60sec"/>
+  <resetfailure>1day</resetfailure>
+  <logpath>%BASE%\logs</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>1024</sizeThreshold>
+    <keepFiles>3</keepFiles>
+  </log>
+</service>

@@ -1,0 +1,17 @@
+--- scripts/Start-NutServer.ps1
++++ scripts/Start-NutServer.ps1
+@@ -31,7 +31,13 @@
+ $env:NUT_CONFPATH = Join-Path $Root 'etc'
+ $env:NUT_STATEPATH = Join-Path $Root 'var'
+ $env:NUT_ALTPIDPATH = $env:NUT_STATEPATH
+-$env:PATH = (Join-Path $Root 'bin') + ';' + $env:PATH
++# Recovery invokes this script repeatedly in the same service process.
++# Keep a single bin entry so PATH cannot grow past the Windows limit.
++$nutBinPath = Join-Path $Root 'bin'
++$otherPathEntries = @($env:PATH -split ';' | Where-Object {
++    $_.Trim().Trim('"').TrimEnd('\') -ine $nutBinPath.TrimEnd('\')
++})
++$env:PATH = (@($nutBinPath) + $otherPathEntries) -join ';'
+ $logDir = Join-Path $Root 'logs'
+ $stopFile = Join-Path $env:NUT_STATEPATH 'stop-server'
+ if (-not $SkipWatchdog -and (Test-Path -LiteralPath $stopFile)) {

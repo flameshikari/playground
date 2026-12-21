@@ -74,3 +74,13 @@ build-tcl-s55h:
 .PHONY: build-htmlol build-ps2smb build-zoe
 build-htmlol build-ps2smb build-zoe:
 	$(MAKE) -C containers/$(@:build-%=%) build
+
+.PHONY: prepare-nutdesk test-nutdesk build-nutdesk
+prepare-nutdesk:
+	$(MAKE) -C software/nutdesk prepare
+
+test-nutdesk:
+	$(MAKE) -C software/nutdesk test
+
+build-nutdesk:
+	$(MAKE) -C software/nutdesk build

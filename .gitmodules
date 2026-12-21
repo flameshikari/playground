@@ -17,3 +17,6 @@
 	path = software/openrgb/vendor/openrgb
 	url = https://gitlab.com/CalcProgrammer1/OpenRGB
 	shallow = true
+[submodule "nutdesk/upstream"]
+	path = software/nutdesk/vendor/nutdesk
+	url = https://github.com/kriseniprak/NutDesk.git

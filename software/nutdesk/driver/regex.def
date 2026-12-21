@@ -1,0 +1,6 @@
+LIBRARY libsystre-0.dll
+EXPORTS
+regcomp
+regexec
+regerror
+regfree

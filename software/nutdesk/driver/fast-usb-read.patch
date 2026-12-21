@@ -1,0 +1,24 @@
+--- a/drivers/nutdrv_qx.c
++++ b/drivers/nutdrv_qx.c
+@@ -58,7 +58,7 @@
+ #	define DRIVER_NAME	"Generic Q* Serial driver"
+ #endif	/* QX_USB */
+ 
+-#define DRIVER_VERSION	"0.55"
++#define DRIVER_VERSION	"0.55-winnut-fast-usb-read"
+ 
+ #ifdef QX_SERIAL
+ #	include "serial.h"
+@@ -2696,10 +2696,12 @@
+ 			}
+ 		}
+ 
++#ifndef WIN32
+ 		if (bytes_available <= 2) {
+ 			/* Slow down, let the UPS buffer more bytes */
+ 			usleep(10000);
+ 		}
++#endif /* Windows timer rounding can overflow small Richcomm UART buffers. */
+ 	}
+ end_of_message:
+ 

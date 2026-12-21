@@ -1,0 +1,15 @@
+/client/
+/local/
+/build/
+/dist/
+/.prepare.*/
+/service/etc/upsd.users
+/service/var/
+/service/logs/
+/service/backups/
+**/client-credentials.json
+**/upsd.users
+**/installed-state.json
+*.log
+*.bak
+/legacy/nut-original/runtime/

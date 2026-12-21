@@ -1,0 +1,29 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <UsingTask TaskName="Csc" AssemblyFile="$(MSBuildToolsPath)\Roslyn\Microsoft.Build.Tasks.CodeAnalysis.dll" />
+  <Target Name="CompileSatelliteResourcesWithRoslyn"
+          AfterTargets="_GenerateSatelliteAssemblyInputs"
+          Condition="'$(GenerateSatelliteAssembliesForCore)' == 'true' and '@(_SatelliteAssemblyResourceInputs)' != ''"
+          Inputs="$(MSBuildAllProjects);@(_SatelliteAssemblyResourceInputs)"
+          Outputs="$(IntermediateOutputPath)%(_SatelliteAssemblyResourceInputs.Culture)\$(TargetName).resources.dll">
+    <PropertyGroup>
+      <_SatelliteDirectory>$(IntermediateOutputPath)%(_SatelliteAssemblyResourceInputs.Culture)</_SatelliteDirectory>
+    </PropertyGroup>
+    <MakeDir Directories="$(_SatelliteDirectory)" />
+    <ItemGroup>
+      <_SatelliteAttributes Remove="@(_SatelliteAttributes)" />
+      <_SatelliteAttributes Include="System.Reflection.AssemblyCultureAttribute">
+        <_Parameter1>%(_SatelliteAssemblyResourceInputs.Culture)</_Parameter1>
+      </_SatelliteAttributes>
+      <_SatelliteAttributes Include="System.Reflection.AssemblyVersionAttribute">
+        <_Parameter1>$(Version)</_Parameter1>
+      </_SatelliteAttributes>
+    </ItemGroup>
+    <WriteCodeFragment Language="C#" AssemblyAttributes="@(_SatelliteAttributes)" OutputFile="$(_SatelliteDirectory)\AssemblyInfo.cs" />
+    <Csc Sources="$(_SatelliteDirectory)\AssemblyInfo.cs" Resources="@(_SatelliteAssemblyResourceInputs)"
+         References="@(ReferencePath)" TargetType="Library" NoLogo="true" UseSharedCompilation="false"
+         OutputAssembly="$(_SatelliteDirectory)\$(TargetName).resources.dll" />
+    <ItemGroup>
+      <FileWrites Include="$(_SatelliteDirectory)\AssemblyInfo.cs;$(_SatelliteDirectory)\$(TargetName).resources.dll" />
+    </ItemGroup>
+  </Target>
+</Project>

@@ -1,0 +1,13 @@
+--- a/libusb/os/windows_winusb.c
++++ b/libusb/os/windows_winusb.c
+@@ -4436,6 +4436,10 @@
+ 				}
+ 
+ 				if (transfer_priv->hid_buffer[0] == 0) {
++                    /* ReadFile includes the synthetic Windows report-ID byte.
++                     * DeviceIoControl control transfers already exclude it. */
++                    if (transfer->type != LIBUSB_TRANSFER_TYPE_CONTROL)
++                        length--;
+ 					memcpy(transfer_priv->hid_dest, transfer_priv->hid_buffer + 1, length);
+ 				} else {
+ 					memcpy(transfer_priv->hid_dest, transfer_priv->hid_buffer, length);
