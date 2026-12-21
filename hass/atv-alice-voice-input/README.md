@@ -26,7 +26,7 @@ The client supports Android 7.1+ and standard speech recognition intents or serv
 
 ## Package
 
-Run `make build` in this folder to create `build/atv-alice-voice-input.tar.gz`. Extract it into the Home Assistant configuration directory. The examples describe the configuration you need to merge separately. Then build and configure the [Android client](../../android/atv-alice-voice-input/).
+Install `uv` and the Cairo shared library. Run `make build` in this folder to create `build/atv-alice-voice-input.tar.gz`. The build renders both PNG icons from `icon.svg` using CairoSVG. Extract the archive into the Home Assistant configuration directory. The examples describe the configuration you need to merge separately. Then build and configure the [Android client](../../android/atv-alice-voice-input/).
 
 ## Upgrading
 
