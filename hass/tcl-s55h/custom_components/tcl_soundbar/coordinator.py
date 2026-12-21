@@ -22,6 +22,7 @@ from .protocol import Command, FrameStream, State, decode, encode
 
 _LOGGER = logging.getLogger(__name__)
 BLE_ERRORS = (BleakError, OSError, TimeoutError, EOFError)
+STARTUP_CONNECT_TIMEOUT = 8
 
 
 class SoundbarCoordinator(DataUpdateCoordinator[State]):
@@ -142,16 +143,26 @@ class SoundbarCoordinator(DataUpdateCoordinator[State]):
                 new_connection = self._client is None or not self._client.is_connected
                 if new_connection:
                     await self._disconnect()
-                    await self._connect()
+                    # A cached advertisement can outlive a sleeping soundbar.
+                    # Let HA retry after startup instead of blocking other automations.
+                    if self.hass.is_running:
+                        await self._connect()
+                    else:
+                        async with asyncio.timeout(STARTUP_CONNECT_TIMEOUT):
+                            await self._connect()
                 await self._read_state()
                 if new_connection:
                     await self._write(Command.VERSION)
                 if self._client is None:
                     raise BleakError("Soundbar disconnected")
                 return self._state.copy()
+            except asyncio.CancelledError:
+                await self._disconnect()
+                raise
             except BLE_ERRORS as err:
                 await self._disconnect()
-                raise UpdateFailed(f"Could not read soundbar state: {err}") from err
+                reason = str(err) or type(err).__name__
+                raise UpdateFailed(f"Could not read soundbar state: {reason}") from err
 
     async def command(
         self, command: Command, value: int = 0, *, target: tuple[str, int] | None = None
