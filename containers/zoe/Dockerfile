@@ -1,4 +1,4 @@
-FROM alpine:3.24 AS ui
+FROM alpine:3.25 AS ui
 ARG TARGETPLATFORM
 RUN set -eu; apk add --no-cache curl tar; \
     case "$TARGETPLATFORM" in \
