@@ -1,4 +1,4 @@
-FROM alpine:3.24 AS ghfs
+FROM alpine:3.25 AS ghfs
 ARG TARGETARCH
 RUN set -eu; apk add --no-cache curl tar; \
     case "$TARGETARCH" in \
@@ -11,7 +11,7 @@ RUN set -eu; apk add --no-cache curl tar; \
     echo "$sha  /tmp/ghfs.tgz" | sha256sum -c -; \
     tar -C /tmp -xzf /tmp/ghfs.tgz
 
-FROM alpine:3.24
+FROM alpine:3.25
 RUN apk add --no-cache samba-common-tools samba-server su-exec && \
     adduser -H -D -s /sbin/nologin -u 2000 opl && mkdir -p /run/samba /mnt/opl
 COPY smb.conf /etc/samba/smb.conf
